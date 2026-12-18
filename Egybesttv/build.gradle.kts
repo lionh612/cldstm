@@ -1,5 +1,4 @@
-version = 1
-
+version = 2
 cloudstream {
     description = "abdo_egybesttv provider for CloudStream (https://egybesttv.net)"
     authors = listOf("abdo_egybesttv")
