@@ -55,6 +55,28 @@ class EgybesttvProvider : MainAPI() {
         if (sessionCookie.isBlank()) emptyMap() else mapOf("Cookie" to sessionCookie)
 
 
+    // Site <title> from inspection: a card whose title IS the site title is
+    // the homepage/logo card, never a real title (egybesttv repeated it first
+    // in every section).
+    private val siteTitle = "ايجي بست - EgyBest | مشاهدة افلام و مسلسلات و انمي مترجم"
+
+    private fun normTitle(t: String): String =
+        t.lowercase().replace(Regex("[^\\p{L}\\p{N}]+"), " ").replace(Regex("\\s+"), " ").trim()
+
+    private fun isSiteTitleCard(title: String): Boolean {
+        val t = normTitle(title)
+        if (t.isEmpty()) return true
+        if (t == "home" || t == "homepage" || t == "الرئيسية" || t == "الصفحة الرئيسية") return true
+        val s = normTitle(siteTitle)
+        if (s.isEmpty()) return false
+        if (t == s) return true
+        // Site titles look like "Name | tagline...": card alt often carries the
+        // whole thing or just the name part.
+        val namePart = normTitle(siteTitle.substringBefore("|").substringBefore("-").substringBefore("–"))
+        if (namePart.length >= 3 && (t == namePart || t.startsWith(s))) return true
+        return false
+    }
+
     private data class Card(val title: String, val url: String, val poster: String?)
 
     // Real poster attrs beat lazy placeholders (egybesttv: src=src-default
@@ -106,7 +128,9 @@ class EgybesttvProvider : MainAPI() {
                     RegexOption.IGNORE_CASE).containsMatchIn(path)) continue
             if (!block.contains("<img", true) && !block.contains("background-image", true)) continue
             val poster = pickPoster(block)
-            if (poster == null && block.lowercase().contains("logo")) continue
+            // No real poster + logo/placeholder/default image = logo/home card.
+            if (poster == null && Regex("logo|favicon|placeholder|no-image|default|avatar",
+                    RegexOption.IGNORE_CASE).containsMatchIn(block)) continue
             if (!seen.add(href)) continue
             val title = Regex("alt=[\"']([^\"']+)[\"']", RegexOption.IGNORE_CASE)
                 .find(block)?.groupValues?.get(1)
@@ -118,6 +142,7 @@ class EgybesttvProvider : MainAPI() {
                 ?: continue
             val cleanTitle = title.replace(Regex("\\s+"), " ").trim()
             if (cleanTitle.length < 2 || cleanTitle.contains("+18")) continue
+            if (isSiteTitleCard(cleanTitle)) continue
             out.add(Card(cleanTitle, href, poster))
         }
         return out
