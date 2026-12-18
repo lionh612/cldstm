@@ -57,26 +57,68 @@ class EgybesttvProvider : MainAPI() {
 
     private data class Card(val title: String, val url: String, val poster: String?)
 
+    // Real poster attrs beat lazy placeholders (egybesttv: src=src-default
+    // placeholder, data-img=<real poster>); logo/placeholder images skipped.
+    private fun isPlaceholderPoster(url: String?): Boolean {
+        if (url.isNullOrBlank()) return true
+        val u = url.lowercase()
+        if (u.startsWith("data:")) return true
+        return listOf("logo", "favicon", "placeholder", "no-image", "noimage",
+            "no_image", "default", "blank", "spacer", "transparent", "1x1",
+            "loading", "lazy-load", "avatar", "film-strip", "filmstrip")
+            .any { u.contains(it) }
+    }
+
+    private fun pickPoster(block: String): String? {
+        val attrs = listOf("data-img", "data-src", "data-lazy-src", "data-echo",
+            "data-original", "data-image", "data-lazy", "data-bg",
+            "data-srcset", "srcset", "src")
+        for (attr in attrs) {
+            for (m in Regex(attr + "=[\"']([^\"']+)[\"']", RegexOption.IGNORE_CASE).findAll(block)) {
+                var v = m.groupValues[1].trim().replace("&amp;", "&")
+                if (attr.endsWith("srcset"))
+                    v = v.split(",").lastOrNull()?.trim()?.substringBefore(" ") ?: continue
+                if (!isPlaceholderPoster(v)) return abs(v)
+            }
+        }
+        val bg = Regex("background-image\\s*:\\s*url\\([\"']?([^\"')]+)", RegexOption.IGNORE_CASE)
+            .find(block)?.groupValues?.get(1)?.trim()?.replace("&amp;", "&")
+        if (bg != null && !isPlaceholderPoster(bg)) return abs(bg)
+        return null
+    }
+
     private fun parseCards(html: String): List<Card> {
         val out = mutableListOf<Card>()
         val seen = mutableSetOf<String>()
         val re = Regex(
-            "<a[^>]+href=[\"']([^\"']+)[\"'][^>]*>(?:(?!</a>).)*?<img[^>]+>",
+            "<a[^>]+href=[\"']([^\"']+)[\"'][^>]*>(.*?)</a>",
             setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)
         )
         for (m in re.findAll(html)) {
             val block = m.value
-            val href = abs(m.groupValues[1])
+            val rawHref = m.groupValues[1].trim()
+            if (rawHref.startsWith("#") || rawHref.startsWith("javascript")) continue
+            val href = abs(rawHref)
+            // Exclude homepage/logo card and category/nav links.
+            val path = href.removePrefix(mainUrl).substringBefore("?").substringBefore("#")
+            if (path.length <= 1) continue
+            if (Regex("(^|/)(category|categories|cat|channel|tag|genre|section|main|home|login|register|search|page)(/|$)",
+                    RegexOption.IGNORE_CASE).containsMatchIn(path)) continue
+            if (!block.contains("<img", true) && !block.contains("background-image", true)) continue
+            val poster = pickPoster(block)
+            if (poster == null && block.lowercase().contains("logo")) continue
             if (!seen.add(href)) continue
-            val poster = Regex("src=[\"']([^\"']+)[\"']", RegexOption.IGNORE_CASE)
-                .find(block)?.groupValues?.get(1)
-                ?: Regex("src=[\"']([^\"']+)[\"']", RegexOption.IGNORE_CASE).find(block)?.groupValues?.get(1)
             val title = Regex("alt=[\"']([^\"']+)[\"']", RegexOption.IGNORE_CASE)
                 .find(block)?.groupValues?.get(1)
-                ?: Regex("title=[\"']([^\"']+)[\"']", RegexOption.IGNORE_CASE).find(block)?.groupValues?.get(1)
+                ?: Regex("<h[1-6][^>]*>(.*?)</h[1-6]>",
+                    setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
+                    .find(block)?.groupValues?.get(1)?.replace(Regex("<[^>]+>"), " ")
+                ?: Regex("title=[\"']([^\"']+)[\"']", RegexOption.IGNORE_CASE)
+                    .find(block)?.groupValues?.get(1)
                 ?: continue
-            if (title.contains("+18")) continue
-            out.add(Card(title.trim(), href, poster?.let { abs(it) }))
+            val cleanTitle = title.replace(Regex("\\s+"), " ").trim()
+            if (cleanTitle.length < 2 || cleanTitle.contains("+18")) continue
+            out.add(Card(cleanTitle, href, poster))
         }
         return out
     }
@@ -92,7 +134,7 @@ class EgybesttvProvider : MainAPI() {
 
     override suspend fun search(query: String): List<SearchResponse> {
         val q = URLEncoder.encode(query, "UTF-8")
-        val url = mainUrl + "?s=%s".replace("%s", q)
+        val url = mainUrl + "/search/%s/".replace("%s", q)
         val html = app.get(url, referer = enc(mainUrl), headers = authHeaders()).text
         return parseCards(html).map {
             newMovieSearchResponse(it.title, it.url, TvType.Movie) { posterUrl = it.poster }
@@ -154,6 +196,7 @@ class EgybesttvProvider : MainAPI() {
     ): Boolean {
         val found = mutableListOf<Triple<String, Int, String>>() // url, quality, server
         val debug = StringBuilder("template=base64-watch")
+        
         try {
             val page = app.get(data, referer = enc(mainUrl), headers = authHeaders()).text
             val embeds = mutableListOf<String>()
