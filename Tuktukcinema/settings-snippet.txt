@@ -1,0 +1,3 @@
+// أضف في settings.gradle.kts (اسم المشروع = الاسم الظاهر في قائمة التثبيت)
+include(":abdo_tuktukcinema")
+project(":abdo_tuktukcinema").projectDir = file("Tuktukcinema")
