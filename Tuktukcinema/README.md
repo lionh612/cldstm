@@ -1,5 +1,5 @@
 # abdo_tuktukcinema
-إضافة CloudStream لموقع tuktukcinema (https://tuktukcinema.top)، مولّدة بتطبيق مولد إضافات abdo.
+إضافة CloudStream لموقع tuktukcinemas (https://tuktukcinema.top)، مولّدة بتطبيق مولد إضافات abdo.
 
 ## التثبيت المحلي
 1. ابنِ ملف .cs3: gradle :abdo_tuktukcinema:make  (أو make makePluginsJson للكل)
