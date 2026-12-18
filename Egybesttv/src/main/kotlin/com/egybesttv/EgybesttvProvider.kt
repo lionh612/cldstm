@@ -25,12 +25,12 @@ class EgybesttvProvider : MainAPI() {
         mainUrl + "/trends" to "التريند",
         mainUrl + "/category/movies" to "افلام",
         mainUrl + "/category/movies/%d8%a7%d9%81%d9%84%d8%a7%d9%85-%d8%a7%d8%ac%d9%86%d8%a8%d9%8a%d8%a9" to "افلام اجنبية",
-        mainUrl + "/category/movies/%d8%a7%d9%81%d9%84%d8%a7%d9%85-%d8%a7%d8%ac%d9%86%d8%a8%d9%8a%d8%a9-2025" to "افلام اجنبية 2025",
-        mainUrl + "/category/movies/%d8%a7%d9%81%d9%84%d8%a7%d9%85-%d8%a7%d8%ac%d9%86%d8%a8%d9%8a%d8%a9-2026" to "افلام اجنبية 2026",
         mainUrl + "/category/movies/%d8%a7%d9%81%d9%84%d8%a7%d9%85-%d8%a7%d8%b3%d9%8a%d9%88%d9%8a" to "افلام اسيوي",
         mainUrl + "/category/movies/%d8%a7%d9%81%d9%84%d8%a7%d9%85-%d8%aa%d8%b1%d9%83%d9%8a%d8%a9" to "افلام تركية",
         mainUrl + "/category/movies/%d8%a7%d9%81%d9%84%d8%a7%d9%85-%d8%b9%d8%b1%d8%a8%d9%8a" to "افلام عربي",
-        mainUrl + "/category/movies/%d8%a7%d9%81%d9%84%d8%a7%d9%85-%d9%87%d9%86%d8%af%d9%8a%d8%a9" to "افلام هندية"
+        mainUrl + "/category/movies/%d8%a7%d9%81%d9%84%d8%a7%d9%85-%d9%87%d9%86%d8%af%d9%8a%d8%a9" to "افلام هندية",
+        mainUrl + "/category/anime/%d8%a7%d9%81%d9%84%d8%a7%d9%85-%d9%83%d8%b1%d8%aa%d9%88%d9%86" to "افلام كرتون",
+        mainUrl + "/category/anime/%d9%85%d8%b3%d9%84%d8%b3%d9%84%d8%a7%d8%aa-%d9%83%d8%b1%d8%aa%d9%88%d9%86" to "مسلسلات كرتون"
     )
 
     private fun enc(url: String): String =
@@ -121,12 +121,18 @@ class EgybesttvProvider : MainAPI() {
             val rawHref = m.groupValues[1].trim()
             if (rawHref.startsWith("#") || rawHref.startsWith("javascript")) continue
             val href = abs(rawHref)
+            // External-host links are ads/parked pages, never title cards.
+            val hrefHost = try { java.net.URL(href).host } catch (e: Exception) { "" }
+            val mainHost = try { java.net.URL(mainUrl).host } catch (e: Exception) { "" }
+            if (hrefHost.isNotEmpty() && mainHost.isNotEmpty() && hrefHost != mainHost &&
+                !hrefHost.endsWith("." + mainHost.removePrefix("www."))) continue
             // Exclude homepage/logo card and category/nav links.
             val path = href.removePrefix(mainUrl).substringBefore("?").substringBefore("#")
             if (path.length <= 1) continue
             if (Regex("(^|/)(category|categories|cat|channel|tag|genre|section|main|home|login|register|search|page)(/|$)",
                     RegexOption.IGNORE_CASE).containsMatchIn(path)) continue
-            if (!block.contains("<img", true) && !block.contains("background-image", true)) continue
+            if (!block.contains("<img", true) && !block.contains("background-image", true) &&
+                !Regex("data-(?:img|src|echo|image|bg)=[\"']https?://", RegexOption.IGNORE_CASE).containsMatchIn(block)) continue
             val poster = pickPoster(block)
             // No real poster + logo/placeholder/default image = logo/home card.
             if (poster == null && Regex("logo|favicon|placeholder|no-image|default|avatar",
@@ -137,6 +143,11 @@ class EgybesttvProvider : MainAPI() {
                 ?: Regex("<h[1-6][^>]*>(.*?)</h[1-6]>",
                     setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
                     .find(block)?.groupValues?.get(1)?.replace(Regex("<[^>]+>"), " ")
+                ?: Regex("<(?:div|span|p)[^>]+class=[\"'][^\"']*(?:title|caption|name)[^\"']*[\"'][^>]*>([\\s\\S]*?)</(?:div|span|p)>",
+                    RegexOption.IGNORE_CASE).find(block)?.groupValues?.get(1)
+                    ?.replace(Regex("<[^>]+>"), " ")
+                ?: Regex("<strong[^>]*>([\\s\\S]*?)</strong>", RegexOption.IGNORE_CASE)
+                    .find(block)?.groupValues?.get(1)?.replace(Regex("<[^>]+>"), " ")
                 ?: Regex("title=[\"']([^\"']+)[\"']", RegexOption.IGNORE_CASE)
                     .find(block)?.groupValues?.get(1)
                 ?: continue
@@ -144,6 +155,55 @@ class EgybesttvProvider : MainAPI() {
             if (cleanTitle.length < 2 || cleanTitle.contains("+18")) continue
             if (isSiteTitleCard(cleanTitle)) continue
             out.add(Card(cleanTitle, href, poster))
+        }
+        // Overlay-sibling cards: poster <img> then empty overlay <a>
+        // (anime4up/vidbox style); title from img alt.
+        val overlay = Regex(
+            "<img[^>]+>\\s*(?:<[^>]+>\\s*)*<a[^>]+href=[\"']([^\"']+)[\"'][^>]*>\\s*</a>",
+            setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
+        for (m in overlay.findAll(html)) {
+            val href = abs(m.groupValues[1].trim())
+            val path = href.removePrefix(mainUrl).substringBefore("?").substringBefore("#")
+            if (path.length <= 1 || !seen.add(href)) continue
+            if (Regex("(^|/)(category|categories|cat|channel|tag|genre|section|main|home|login|register|search|page|all-content|live|browse)(/|$)",
+                    RegexOption.IGNORE_CASE).containsMatchIn(path)) continue
+            val img = Regex("<img[^>]+>", RegexOption.IGNORE_CASE).find(m.value)?.value ?: continue
+            val poster = pickPoster(img) ?: continue
+            val t = Regex("alt=[\"']([^\"']+)[\"']", RegexOption.IGNORE_CASE)
+                .find(img)?.groupValues?.get(1)?.replace(Regex("\\s+"), " ")?.trim() ?: continue
+            if (t.length < 2 || t.contains("+18") || isSiteTitleCard(t)) continue
+            out.add(Card(t, href, poster))
+        }
+        // Sibling pairing: <img alt="Poster for X"> + separate title anchor
+        // with matching text (stardima style).
+        val imgAlt = Regex("<img[^>]+alt=[\"'](?:Poster for )?([^\"']{2,})[\"'][^>]*>", RegexOption.IGNORE_CASE)
+        for (m in imgAlt.findAll(html)) {
+            val altTitle = cleanText(m.groupValues[1])
+            val poster = pickPoster(m.value) ?: continue
+            val window = html.substring(m.range.last, minOf(html.length, m.range.last + 3000))
+            val a = Regex("<a[^>]+href=[\"']([^\"']+)[\"'][^>]*>([\\s\\S]*?)</a>",
+                setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
+                .findAll(window).firstOrNull { cleanText(it.groupValues[2]).equals(altTitle, true) } ?: continue
+            val href = abs(a.groupValues[1].trim())
+            val path = href.removePrefix(mainUrl).substringBefore("?").substringBefore("#")
+            if (path.length <= 1 || !seen.add(href)) continue
+            if (Regex("(^|/)(category|categories|cat|channel|tag|genre|section|main|home|login|register|search|page|all-content|live|browse)(/|$)",
+                    RegexOption.IGNORE_CASE).containsMatchIn(path)) continue
+            if (altTitle.length < 2 || altTitle.contains("+18") || isSiteTitleCard(altTitle)) continue
+            out.add(Card(altTitle, href, poster))
+        }
+        // Text-only cards (alooytv series-card): no poster, title in anchor.
+        val textCard = Regex("<div[^>]+class=[\"'][^\"']*(?:series-card|movie-card|title-card)[^\"']*[\"'][^>]*>\\s*<a[^>]+href=[\"']([^\"']+)[\"'][^>]*>([\\s\\S]*?)</a>",
+            setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
+        for (m in textCard.findAll(html)) {
+            val href = abs(m.groupValues[1].trim())
+            val path = href.removePrefix(mainUrl).substringBefore("?").substringBefore("#")
+            if (path.length <= 1 || !seen.add(href)) continue
+            val lastSeg = path.trim('/').substringAfterLast('/').lowercase()
+            if (lastSeg in setOf("series", "movies", "films", "anime", "shows")) continue
+            val t = cleanText(m.groupValues[2].substringBefore("<span"))
+            if (t.length < 2 || t.contains("+18") || isSiteTitleCard(t)) continue
+            out.add(Card(t, href, null))
         }
         return out
     }
@@ -166,21 +226,242 @@ class EgybesttvProvider : MainAPI() {
         }
     }
 
+    // ---- detail scoping (v2.4): related/recommended/sidebar cards must
+    // never leak into poster, episodes or servers of THIS title. On
+    // egybesttv a film page's "latest episodes" cards made the film a
+    // series with unrelated episodes that played other titles.
+    private fun cleanText(raw: String?): String = (raw ?: "")
+        .replace(Regex("<script[\\s\\S]*?</script>", RegexOption.IGNORE_CASE), " ")
+        .replace(Regex("<style[\\s\\S]*?</style>", RegexOption.IGNORE_CASE), " ")
+        .replace(Regex("<[^>]+>"), " ")
+        .replace("&nbsp;", " ").replace("&amp;", "&").replace("&quot;", "\"")
+        .replace("&#039;", "'").replace("&apos;", "'")
+        .replace(Regex("\\s+"), " ").trim()
+
+    private fun metaContent(html: String, key: String): String? =
+        Regex("(?:property|name)=[\"']" + Regex.escape(key) + "[\"'][^>]*content=[\"']([^\"']*)[\"']",
+            RegexOption.IGNORE_CASE).find(html)?.groupValues?.get(1)
+            ?: Regex("content=[\"']([^\"']*)[\"'][^>]*(?:property|name)=[\"']" + Regex.escape(key) + "[\"']",
+                RegexOption.IGNORE_CASE).find(html)?.groupValues?.get(1)
+
+    private fun relatedCut(html: String, from: Int): Int {
+        val markers = listOf("related-posts", "relatedposts", "related_posts",
+            "recommended", "similar-posts", "sidebar", "latest-episodes",
+            "recent-posts", "postSlider", "slideItem", "أحدث الحلقات",
+            "المضاف حديثًا", "أحدث الإضافات", "جديد الموقع", "ذات صلة", "قد يعجبك", "مقترحات")
+        return markers.map { html.indexOf(it, from, ignoreCase = true) }
+            .filter { it > from }.minOrNull() ?: html.length
+    }
+
+    private fun tagMarkerIndex(html: String, names: List<String>): Int? {
+        // class/id attributes only: the same names appear in <style> CSS at
+        // the top of egybesttv pages and must not anchor the scope there.
+        var best: Int? = null
+        for (name in names) {
+            val m = Regex("(?:class|id)=[\"'][^\"']*" + Regex.escape(name),
+                RegexOption.IGNORE_CASE).find(html) ?: continue
+            if (best == null || m.range.first < best) best = m.range.first
+        }
+        return best
+    }
+
+    private fun detailScope(html: String): String {
+        val tagStart = tagMarkerIndex(html, listOf("postImg", "postCover", "mainContent"))
+        val h1 = html.indexOf("<h1", ignoreCase = true).takeIf { it >= 0 }
+        val start = listOfNotNull(tagStart, h1).minOrNull() ?: 0
+        val end = relatedCut(html, start + 300)
+        return html.substring(start, maxOf(end, start))
+    }
+
+    private fun watchScope(html: String): String {
+        val markers = listOf("watch-servers-list", "servList", "blockWatch",
+            "postPlayer", "streamNames", "watch-servers", "server-list",
+            "servers-list", "player-servers", "watchServers", "getEmbed",
+            "modern-player", "fullscreen-clickable", "serversList")
+        val idx = tagMarkerIndex(html, markers)
+        if (idx == null) return html.substring(0, relatedCut(html, 0))
+        val start = maxOf(0, idx - 1200)
+        val end = minOf(relatedCut(html, idx + 300), idx + 40000, html.length)
+        return html.substring(start, maxOf(end, idx))
+    }
+
+    private fun detailTitle(html: String, scope: String): String {
+        // Best h1: logo h1 ("Cima4u"/"TopCinema") must not beat post-title.
+        val og = cleanText(metaContent(html, "og:title"))
+        val h1s = Regex("<h1[^>]*>([\\s\\S]*?)</h1>", RegexOption.IGNORE_CASE)
+            .findAll(scope).map { cleanText(it.groupValues[1]) }
+            .filter { it.length >= 2 && !isSiteTitleCard(it) &&
+                !Regex("تسجيل الدخول|إنشاء حساب|login|sign in|register", RegexOption.IGNORE_CASE).containsMatchIn(it) }
+            .toList()
+        // Prefer h1 that appears in og:title (login-modal/logo h1s do not).
+        var t = h1s.filter { og.isNotEmpty() && normTitle(og).contains(normTitle(it)) }
+            .maxByOrNull { it.length } ?: h1s.maxByOrNull { it.length } ?: ""
+        if (t.isBlank() || isSiteTitleCard(t)) t = og.ifBlank { t }
+        if (t.isBlank()) t = cleanText(
+            Regex("<title[^>]*>([\\s\\S]*?)</title>", RegexOption.IGNORE_CASE)
+                .find(html)?.groupValues?.get(1))
+        // Strip site suffix: "Title | Site | tagline", "Title - Site"
+        t = t.substringBefore(" | ").trim()
+        val siteName = normTitle(siteTitle.substringBefore("|").substringBefore("-"))
+        if (siteName.isNotEmpty()) {
+            for (sep in listOf(" - ", " – ", " — ")) {
+                val tail = t.substringAfterLast(sep, "")
+                if (tail.isNotEmpty() && normTitle(tail) == siteName)
+                    t = t.substringBeforeLast(sep).trim()
+            }
+        }
+        return t.ifBlank { name }
+    }
+
+    private fun detailPoster(html: String, scope: String, title: String): String? {
+        // 1) Main cover img (postImg/poster/cover class or alt == title):
+        //    real attrs first via pickPoster (data-img/data-src before src).
+        val core = normTitle(title)
+        val imgs = Regex("<img[^>]*>", RegexOption.IGNORE_CASE).findAll(scope).map { it.value }.toList()
+        val ranked = imgs.sortedByDescending { tag ->
+            val low = tag.lowercase()
+            var score = 0
+            if (low.contains("postimg") || low.contains("wp-post-image") ||
+                low.contains("poster") || low.contains("cover")) score += 4
+            val alt = Regex("alt=[\"']([^\"']*)[\"']", RegexOption.IGNORE_CASE)
+                .find(tag)?.groupValues?.get(1) ?: ""
+            if (core.isNotEmpty() && normTitle(alt) == core) score += 4
+            if (low.contains("actor") || low.contains("user.png") ||
+                low.contains("avatar")) score -= 8
+            score
+        }
+        for (tag in ranked) {
+            val low = tag.lowercase()
+            if (low.contains("actor") || low.contains("user.png")) continue
+            pickPoster(tag)?.let { return it }
+        }
+        // 2) og:image only if it is a real poster, not the site logo.
+        metaContent(html, "og:image")?.let { og ->
+            if (!isPlaceholderPoster(og)) return abs(og.replace("&amp;", "&"))
+        }
+        // 3) First real poster in the scoped detail area.
+        return pickPoster(scope.substringBefore("watch-servers-list"))
+    }
+
+    private fun detailPlot(html: String, scope: String): String? {
+        val p = Regex("<p[^>]+class=[\"'][^\"']*(?:description|story|plot|synopsis|summary)[^\"']*[\"'][^>]*>([\\s\\S]*?)</p>",
+            RegexOption.IGNORE_CASE).find(scope)?.groupValues?.get(1)
+        var plot = cleanText(p)
+        if (plot.length < 30) plot = cleanText(metaContent(html, "og:description")
+            ?: metaContent(html, "description"))
+        plot = plot.replace(Regex("^\\([^)]{1,30}\\)\\s*"), "").trim()
+        return plot.takeIf { it.length >= 20 }
+    }
+
+    private fun titleTokens(title: String): Set<String> {
+        val stop = setOf("فيلم", "مسلسل", "انمي", "أنمي", "مترجم", "مترجمة",
+            "مدبلج", "مدبلجة", "الحلقة", "حلقة", "الموسم", "كامل", "كاملة",
+            "جميع", "المواسم", "movie", "series", "episode", "season",
+            "watch", "online", "hd", "full")
+        return normTitle(title).split(" ")
+            .filter { it.length >= 3 && it !in stop && !it.all { c -> c.isDigit() } }
+            .toSet()
+    }
+
+    private data class Ep(val href: String, val season: Int, val episode: Int)
+
+    private fun scopedEpisodes(html: String, scope: String, url: String, title: String): List<Ep> {
+        val ogType = (metaContent(html, "og:type") ?: "").lowercase()
+        val movieEvidence = ogType.contains("video.movie") ||
+            title.trim().startsWith("فيلم") || url.contains("/movies/")
+        val seriesEvidence = ogType.contains("tv") ||
+            title.trim().startsWith("مسلسل") || url.contains("/series/")
+        val tokens = titleTokens(title)
+        val currentPath = try {
+            java.net.URLDecoder.decode(
+                java.net.URL(url).path, "UTF-8").trimEnd('/')
+        } catch (e: Exception) { "" }
+        // Explicit episode containers (not latest/related lists).
+        val containerRanges = mutableListOf<IntRange>()
+        for (m in Regex("(?:class|id)=[\"'][^\"']*(?:episodes-list|episode-list|episodesList|season-list|seasons|episodes)[^\"']*[\"']",
+                RegexOption.IGNORE_CASE).findAll(scope)) {
+            val around = scope.substring(maxOf(0, m.range.first - 200),
+                minOf(scope.length, m.range.first + 200)).lowercase()
+            if (around.contains("latest") || around.contains("recent") ||
+                around.contains("related")) continue
+            containerRanges.add(m.range.first..minOf(scope.length, m.range.first + 30000))
+        }
+        val out = mutableListOf<Ep>()
+        val anchorRe = Regex("<a[^>]+href=[\"']([^\"']+)[\"'][^>]*>([\\s\\S]*?)</a>",
+            RegexOption.IGNORE_CASE)
+        for (m in anchorRe.findAll(scope)) {
+            val block = m.value
+            val low = block.lowercase()
+            // Cards (related/latest/sidebar) are never episode links.
+            if (low.contains("postblock") || low.contains("card") ||
+                low.contains("related") || low.contains("sidebar") ||
+                low.contains("latest") || low.contains("recent")) continue
+            if (low.contains("<img") && low.contains("<h3")) continue
+            val href = abs(m.groupValues[1].trim().replace("&amp;", "&"))
+            val decoded = try { java.net.URLDecoder.decode(href, "UTF-8") }
+                catch (e: Exception) { href }
+            val path = try { java.net.URLDecoder.decode(java.net.URL(href).path, "UTF-8") }
+                catch (e: Exception) { decoded }
+            if (Regex("/(category|tag|genre|actor|director|release-year|language|country|search|page)/",
+                    RegexOption.IGNORE_CASE).containsMatchIn(path)) continue
+            val text = cleanText(m.groupValues[2])
+            val epNum = Regex("الحلقة\\s*(\\d+)").find(text)?.groupValues?.get(1)?.toIntOrNull()
+                ?: Regex("الحلقة[-_ ]?(\\d+)").find(decoded)?.groupValues?.get(1)?.toIntOrNull()
+                ?: Regex("(?:episode|ep)[-_ /]?(\\d+)", RegexOption.IGNORE_CASE)
+                    .find(text + " " + decoded)?.groupValues?.get(1)?.toIntOrNull()
+                ?: Regex("[sS]\\d+[eE](\\d+)").find(decoded)?.groupValues?.get(1)?.toIntOrNull()
+                ?: continue
+            val season = Regex("الموسم\\s*(\\d+)").find(text)?.groupValues?.get(1)?.toIntOrNull()
+                ?: Regex("[sS](\\d+)[eE]\\d+").find(decoded)?.groupValues?.get(1)?.toIntOrNull()
+                ?: 1
+            val inContainer = containerRanges.any { m.range.first in it }
+            val nested = currentPath.isNotEmpty() &&
+                path.trimEnd('/').startsWith(currentPath + "/")
+            val slugTokens = normTitle(path.replace('/', ' ')).split(" ").toSet()
+            val overlap = if (tokens.isEmpty()) 0
+                else tokens.count { it in slugTokens }
+            val sameTitle = tokens.isNotEmpty() &&
+                overlap >= maxOf(1, (tokens.size * 3 + 4) / 5)
+            if (!inContainer && !nested && !sameTitle) continue
+            if (movieEvidence && !inContainer && !nested) continue
+            out.add(Ep(href, season, epNum))
+        }
+        val distinct = out.distinctBy { it.season to it.episode }
+            .sortedWith(compareBy({ it.season }, { it.episode }))
+        // A film must not become a series from stray links: require real
+        // structure evidence (>=2 same-title eps, or series evidence).
+        return when {
+            distinct.size >= 2 -> distinct
+            distinct.size == 1 && seriesEvidence && !movieEvidence -> distinct
+            else -> emptyList()
+        }
+    }
+
     override suspend fun load(url: String): LoadResponse {
         val html = app.get(url, referer = enc(mainUrl), headers = authHeaders()).text
-        val title = Regex("<title[^>]*>(.*?)</title>", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
-            .find(html)?.groupValues?.get(1)?.replace(Regex("<[^>]+>"), "")?.trim() ?: name
-        val poster = Regex("property=[\"']og:image[\"'][^>]+content=[\"']([^\"']+)[\"']", RegexOption.IGNORE_CASE)
-            .find(html)?.groupValues?.get(1)?.let { abs(it) }
-        val episodes = Regex("href=[\"']([^\"']*(?:episode|حلقة)[^\"']*)[\"']", RegexOption.IGNORE_CASE)
-            .findAll(html).map { abs(it.groupValues[1]) }.distinct().toList()
-        return if (episodes.size >= 2) {
+        val scope = detailScope(html)
+        val title = detailTitle(html, scope)
+        val poster = detailPoster(html, scope, title)
+        val plot = detailPlot(html, scope)
+        val episodes = scopedEpisodes(html, scope, url, title)
+        return if (episodes.isNotEmpty()) {
             newTvSeriesLoadResponse(title, url, TvType.TvSeries,
-                episodes.mapIndexed { i, ep -> newEpisode(ep) { this.episode = i + 1 } }) {
+                episodes.map { ep ->
+                    newEpisode(ep.href) {
+                        this.name = "الحلقة " + ep.episode
+                        this.season = ep.season
+                        this.episode = ep.episode
+                        this.posterUrl = poster
+                    }
+                }) {
                 posterUrl = poster
+                this.plot = plot
             }
         } else {
-            newMovieLoadResponse(title, url, TvType.Movie, url) { posterUrl = poster }
+            newMovieLoadResponse(title, url, TvType.Movie, url) {
+                posterUrl = poster
+                this.plot = plot
+            }
         }
     }
 
@@ -224,19 +505,38 @@ class EgybesttvProvider : MainAPI() {
         
         try {
             val page = app.get(data, referer = enc(mainUrl), headers = authHeaders()).text
+            // Exact watch/server area of THIS title/episode only: related
+            // cards and sidebar players must not add wrong-title links.
+            val watchPage = watchScope(page)
+            debug.append(" scoped=").append(watchPage.length).append("/").append(page.length)
             val embeds = mutableListOf<String>()
             Regex("<iframe[^>]+(?:src|data-src)=[\"']([^\"']+)[\"']", RegexOption.IGNORE_CASE)
-                .findAll(page).forEach { embeds.add(abs(it.groupValues[1])) }
+                .findAll(watchPage).forEach { embeds.add(abs(it.groupValues[1])) }
             Regex("data-(?:src|embed|url)=[\"'](https?://[^\"']+)[\"']", RegexOption.IGNORE_CASE)
-                .findAll(page).forEach { embeds.add(it.groupValues[1]) }
+                .findAll(watchPage).forEach { embeds.add(it.groupValues[1]) }
 
-            // direct streams on page itself
-            collectStreams(unpackPacked(page), data, "Direct", found)
+            // Watch-page links of THIS title (e.g. /watch?post=<base64>
+            // servers payload): fetch and scan for embeds/streams.
+            Regex("href=[\"']([^\"']*(?:/watch\\?|/watch/|embed\\.php)[^\"']*)[\"']", RegexOption.IGNORE_CASE)
+                .findAll(watchPage).map { abs(it.groupValues[1].replace("&amp;", "&")) }
+                .distinct().take(3).forEach { wurl ->
+                    if (wurl != data) try {
+                        val w = watchScope(app.get(wurl, referer = enc(data)).text)
+                        Regex("<iframe[^>]+(?:src|data-src)=[\"']([^\"']+)[\"']", RegexOption.IGNORE_CASE)
+                            .findAll(w).forEach { embeds.add(abs(it.groupValues[1])) }
+                        Regex("data-(?:src|embed|url)=[\"'](https?://[^\"']+)[\"']", RegexOption.IGNORE_CASE)
+                            .findAll(w).forEach { embeds.add(it.groupValues[1]) }
+                        collectStreams(unpackPacked(w), wurl, "Watch", found)
+                    } catch (e: Exception) { debug.append(" watchHrefFail") }
+                }
+            // direct streams inside the watch area only
+            collectStreams(unpackPacked(watchPage), data, "Direct", found)
 
             // سلسلة القالب المتعرف عليه (متدربة على 30 موقع معروف)
 
             // قالب base64: onclick loadIframe(.../watch/?url=<base64 embed>)
-            Regex("watch/\\?url=([A-Za-z0-9+/=%_-]+)").findAll(page).forEach { m ->
+            // watchPage فقط (قائمة سيرفرات هذا العنوان) — لا روابط ذات صلة.
+            Regex("watch/\\?url=([A-Za-z0-9+/=%_-]+)").findAll(watchPage).forEach { m ->
                 try {
                     val raw = java.net.URLDecoder.decode(m.groupValues[1], "UTF-8")
                     val decoded = String(android.util.Base64.decode(raw, android.util.Base64.DEFAULT))
@@ -244,7 +544,7 @@ class EgybesttvProvider : MainAPI() {
                 } catch (e: Exception) { /* not base64 */ }
             }
             Regex("onclick=[\"'][^\"']*loadIframe[^\"']*[\"'](https?://[^\"']+)[\"']")
-                .findAll(page).forEach { embeds.add(it.groupValues[1]) }
+                .findAll(watchPage).forEach { embeds.add(it.groupValues[1]) }
             debug.append(" base64Embeds=").append(embeds.size)
 
             debug.append(" embeds=").append(embeds.distinct().size)
@@ -257,6 +557,17 @@ class EgybesttvProvider : MainAPI() {
             for (embed in embeds.distinct().take(12)) {
                 val embedHost = try { java.net.URL(embed).host } catch (e: Exception) { "" }
                 if (embedHost.contains("youtube") || embedHost == "youtu.be") continue
+                val embedLow = embed.lowercase()
+                if (embedLow.endsWith(".jpg") || embedLow.endsWith(".png") ||
+                    embedLow.contains("facebook.com") || embedLow.contains("twitter.com") ||
+                    embedLow.contains("t.me/") || embed == "about:blank") continue
+                // Same-site links are only valid as decoded watch wrappers;
+                // a same-site title/category link is a related title, skip it.
+                if (embedHost == siteHost && !embedLow.contains("/watch") &&
+                    !embedLow.contains("embed") && !embedLow.contains("player")) {
+                    debug.append(" skipSameSite=").append(embed.substringAfter(siteHost).take(40))
+                    continue
+                }
                 try {
                     val before = found.size
                     // vidara: POST /api/stream {filecode} -> m3u8 (من arabseed)
