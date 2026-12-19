@@ -208,12 +208,61 @@ class EgybesttvProvider : MainAPI() {
         return out
     }
 
+    // Episode pages are NEVER Movie (tuktukcinema v5 showed الحلقة 12 as
+    // Movie): explicit episode markers in title or URL force TvSeries,
+    // even when no episode list is found (single-episode series).
+    private fun episodeNumberOf(title: String, url: String): Int? {
+        val decoded = try { java.net.URLDecoder.decode(url, "UTF-8") } catch (e: Exception) { url }
+        return Regex("الحلقة\\s*(\\d+)").find(title)?.groupValues?.get(1)?.toIntOrNull()
+            ?: Regex("الحلقة[-_ ]?(\\d+)").find(decoded)?.groupValues?.get(1)?.toIntOrNull()
+            ?: Regex("(?:episode|ep)[-_ /]?(\\d+)", RegexOption.IGNORE_CASE)
+                .find(title + " " + decoded)?.groupValues?.get(1)?.toIntOrNull()
+            ?: Regex("[sS]\\d+[eE](\\d+)").find(decoded)?.groupValues?.get(1)?.toIntOrNull()
+    }
+
+    private fun seasonNumberOf(title: String, url: String): Int {
+        val decoded = try { java.net.URLDecoder.decode(url, "UTF-8") } catch (e: Exception) { url }
+        Regex("[sS](\\d+)[eE]\\d+").find(decoded)?.groupValues?.get(1)?.toIntOrNull()
+            ?.let { return it }
+        Regex("(?:season|الموسم)[-_ /]?(\\d+)", RegexOption.IGNORE_CASE)
+            .find(title + " " + decoded)?.groupValues?.get(1)?.toIntOrNull()
+            ?.let { return it }
+        val word = Regex("الموسم\\s+(\\S+)").find(title)?.groupValues?.get(1) ?: return 1
+        return mapOf("الاول" to 1, "الأول" to 1, "الثاني" to 2, "الثالث" to 3,
+            "الرابع" to 4, "الخامس" to 5, "السادس" to 6, "السابع" to 7,
+            "الثامن" to 8, "التاسع" to 9, "العاشر" to 10)[word] ?: 1
+    }
+
+    private fun isEpisodeTitle(title: String, url: String): Boolean {
+        if (episodeNumberOf(title, url) != null) return true
+        val t = title.trim()
+        if (t.startsWith("فيلم")) return false
+        val decoded = try { java.net.URLDecoder.decode(url, "UTF-8") } catch (e: Exception) { url }
+        return Regex("الموسم\\s+(\\d+|الاول|الأول|الثاني|الثالث|الرابع|الخامس|السادس|السابع|الثامن|التاسع|العاشر)")
+            .containsMatchIn(t) ||
+            Regex("season[-_ /]?\\d+", RegexOption.IGNORE_CASE).containsMatchIn(t + " " + decoded) ||
+            t.startsWith("مسلسل") || t.startsWith("برنامج")
+    }
+
+    private fun seriesTitleOf(title: String): String {
+        var t = title.replace(Regex("^(فيلم|مسلسل|برنامج|انمي|أنمي)\\s+"), "")
+        t = t.replace(Regex("\\s+الموسم\\s+\\S+.*$"), "")
+        t = t.replace(Regex("\\s+الحلقة\\s+\\d+.*$"), "")
+        t = t.replace(Regex("\\s+(مترجم|مترجمة|مدبلج|مدبلجة|كامل|كاملة)(\\s+اون\\s+لاين)?\\s*$"), "")
+        return t.trim().ifEmpty { title.trim() }
+    }
+
+    private fun cardResponse(card: Card): SearchResponse =
+        if (isEpisodeTitle(card.title, card.url))
+            newTvSeriesSearchResponse(seriesTitleOf(card.title), card.url, TvType.TvSeries) {
+                posterUrl = card.poster
+            }
+        else newMovieSearchResponse(card.title, card.url, TvType.Movie) { posterUrl = card.poster }
+
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
         val url = if (page <= 1) request.data else request.data.trimEnd('/') + "/page/" + page + "/"
         val html = app.get(url, referer = enc(mainUrl), headers = authHeaders()).text
-        val items = parseCards(html).map {
-            newMovieSearchResponse(it.title, it.url, TvType.Movie) { posterUrl = it.poster }
-        }
+        val items = parseCards(html).map { cardResponse(it) }
         return newHomePageResponse(request.name, items, hasNext = items.isNotEmpty())
     }
 
@@ -221,9 +270,7 @@ class EgybesttvProvider : MainAPI() {
         val q = URLEncoder.encode(query, "UTF-8")
         val url = mainUrl + "/search/%s/".replace("%s", q)
         val html = app.get(url, referer = enc(mainUrl), headers = authHeaders()).text
-        return parseCards(html).map {
-            newMovieSearchResponse(it.title, it.url, TvType.Movie) { posterUrl = it.poster }
-        }
+        return parseCards(html).map { cardResponse(it) }
     }
 
     // ---- detail scoping (v2.4): related/recommended/sidebar cards must
@@ -443,9 +490,16 @@ class EgybesttvProvider : MainAPI() {
         val title = detailTitle(html, scope)
         val poster = detailPoster(html, scope, title)
         val plot = detailPlot(html, scope)
-        val episodes = scopedEpisodes(html, scope, url, title)
+        val found = scopedEpisodes(html, scope, url, title)
+        // Episode page with no list found: single-episode TvSeries, never
+        // Movie (its own URL is the episode data for loadLinks).
+        val episodes = if (found.isEmpty() && isEpisodeTitle(title, url))
+            listOf(Ep(url, seasonNumberOf(title, url), episodeNumberOf(title, url) ?: 1))
+        else found
         return if (episodes.isNotEmpty()) {
-            newTvSeriesLoadResponse(title, url, TvType.TvSeries,
+            newTvSeriesLoadResponse(
+                if (isEpisodeTitle(title, url)) seriesTitleOf(title) else title,
+                url, TvType.TvSeries,
                 episodes.map { ep ->
                     newEpisode(ep.href) {
                         this.name = "الحلقة " + ep.episode
@@ -466,33 +520,43 @@ class EgybesttvProvider : MainAPI() {
     }
 
     private fun unpackPacked(html: String): String {
-        // Dean Edwards packer unpack by index parsing
-        val marker = html.indexOf(".split('|')")
-        if (marker < 0) return html
-        val head = html.substring(0, marker)
-        val argsRe = Regex("',([0-9]+),([0-9]+),'$")
-        val m = argsRe.find(head) ?: return html
-        val radix = m.groupValues[1].toIntOrNull() ?: return html
-        val count = m.groupValues[2].toIntOrNull() ?: return html
-        val start = head.lastIndexOf("}('")
-        if (start < 0) return html
-        var payload = head.substring(start + 3, m.range.first)
-        val dictStart = html.indexOf("'", marker)
-        val dictEnd = html.indexOf("'", dictStart + 1)
-        if (dictStart < 0 || dictEnd < 0) return html
-        val dict = html.substring(dictStart + 1, dictEnd).split("|")
-        fun decode(word: String): String {
-            val idx = try { word.toInt(radix) } catch (e: Exception) { return word }
-            return if (idx in dict.indices && dict[idx].isNotEmpty()) dict[idx] else word
+        // Dean Edwards packer, EVERY block: }('payload',radix,count,
+        // 'dict'.split('|')). The dict sits BEFORE .split('|'); the old
+        // index parsing looked after it and never unpacked uqload at
+        // all, so the real master m3u8 stayed invisible.
+        val out = StringBuilder(html)
+        val blockRe = Regex(
+            "\\}\\('([\\s\\S]*?)',([0-9]+),([0-9]+),'([^']*)'\\.split\\('\\|'\\)")
+        for (m in blockRe.findAll(html)) {
+            val radix = m.groupValues[2].toIntOrNull() ?: continue
+            val dict = m.groupValues[4].split("|")
+            fun decode(word: String): String {
+                val idx = try { word.toInt(radix) } catch (e: Exception) { return word }
+                return if (idx in dict.indices && dict[idx].isNotEmpty()) dict[idx] else word
+            }
+            out.append("\n").append(
+                Regex("\\b[0-9a-zA-Z]+\\b").replace(m.groupValues[1]) { decode(it.value) })
         }
-        payload = Regex("\\b[0-9a-zA-Z]+\\b").replace(payload) { decode(it.value) }
-        return html + "\n" + payload
+        return out.toString()
     }
 
-    private fun qualityOf(url: String, text: String): Int {
-        val m = Regex("(360|480|720|1080|2160)p?").find(url + " " + text)
+    private fun qualityOf(url: String): Int {
+        // Quality from the URL itself only, delimited (720p, /720/).
+        // Scanning the whole page HTML stamped every stream with the
+        // first quality mentioned anywhere on the page.
+        val m = Regex("(?:^|[^0-9])(360|480|720|1080|2160)p(?:[^0-9]|$)")
+            .find(url.lowercase())
+            ?: Regex("/(360|480|720|1080|2160)/").find(url)
         return m?.groupValues?.get(1)?.toIntOrNull() ?: 0
     }
+
+    // One candidate stream with everything playback needs: the embed
+    // page as referer and extractor headers. Dropping these and using
+    // the site root as referer made CDN links spin forever.
+    private data class Found(
+        val url: String, val quality: Int, val server: String,
+        val referer: String, val headers: Map<String, String> = emptyMap()
+    )
 
     override suspend fun loadLinks(
         data: String,
@@ -500,7 +564,7 @@ class EgybesttvProvider : MainAPI() {
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit
     ): Boolean {
-        val found = mutableListOf<Triple<String, Int, String>>() // url, quality, server
+        val found = mutableListOf<Found>()
         val debug = StringBuilder("template=base64-watch")
         
         try {
@@ -578,7 +642,10 @@ class EgybesttvProvider : MainAPI() {
                         collectStreams(resp.replace("\\/", "/"), embed, "vidara", found)
                     }
                     if (found.size == before) {
-                        val eh = app.get(embed, referer = enc(data)).text
+                        val eresp = app.get(embed, referer = enc(data))
+                        if (eresp.code >= 400) debug.append(" embedHttp:")
+                            .append(hostOf(embed)).append(":").append(eresp.code)
+                        val eh = eresp.text
                         // ok.ru/doodstream/streamtape/vk: loadExtractor أضمن؛
                         // الباقي (uqload/mixdrop/voe/vidspeeds/earnvids...) packed JS
                         collectStreams(unpackPacked(eh), embed, hostOf(embed), found)
@@ -588,56 +655,169 @@ class EgybesttvProvider : MainAPI() {
                                 val u = "https://" + embedHost + "/get_video?id=" + m.groupValues[1] +
                                     "&expires=" + m.groupValues[2] + "&ip=" + m.groupValues[3] +
                                     "&token=" + m.groupValues[4] + "&stream=1"
-                                if (found.none { it.first == u }) found.add(Triple(u, 0, "streamtape"))
+                                if (found.none { it.url == u }) found.add(Found(u, 0, "streamtape", embed))
                             }
                     }
-                    if (found.size == before && embedHost != siteHost) {
+                    // Known extractor hosts: always also ask loadExtractor
+                    // (the hand-built extensions rely on it), merging and
+                    // deduping; scrape alone missed/dead-ended several.
+                    val extractorHost = listOf("uqload", "mp4upload", "vidmoly",
+                        "vidspeed", "streamtape", "dood", "ok.ru", "mixdrop",
+                        "voe", "filemoon", "streamwish", "vidara", "1vid",
+                        "hgcloud", "bysesukior", "earnvids", "lulustream")
+                        .any { embedHost.contains(it) }
+                    if ((found.size == before || extractorHost) && embedHost != siteHost) {
                         loadExtractor(embed, enc(data), subtitleCallback) { link ->
                             // تجاهل أي ناتج هو صفحة embed نفسها (3003)
-                            if (link.url.contains(".m3u8") || link.url.contains(".mp4") ||
+                            val lp = try { java.net.URL(link.url).path.lowercase() }
+                                catch (e: Exception) { "" }
+                            if (lp.endsWith(".m3u8") || lp.endsWith(".mp4") ||
                                 link.type == ExtractorLinkType.M3U8) {
-                                found.add(Triple(link.url, link.quality, hostOf(embed)))
+                                if (found.none { it.url == link.url }) found.add(Found(
+                                    link.url, link.quality, hostOf(embed),
+                                    link.referer.ifBlank { embed }, link.headers))
                             }
                         }
                     }
                     if (found.size == before) debug.append(" noStream:").append(hostOf(embed))
-                } catch (e: Exception) { debug.append(" embedFail:").append(hostOf(embed)) }
+                } catch (e: Exception) { debug.append(" embedFail:").append(hostOf(embed)).append(":").append(e.javaClass.simpleName) }
             }
         } catch (e: Exception) { debug.append(" loadLinks=").append(e.javaClass.simpleName) }
+
+        // Validate before emitting: probe every candidate, expand HLS
+        // masters into real variants, drop dead links. Emitting
+        // unprobed links is what left the player spinning.
+        val validated = validateFound(found, debug)
+        debug.append(" validated=").append(validated.size)
+            .append("/").append(found.size)
 
         // Global quality filter: 360, 480, 720 only + one labeled fallback
         val bucket = { q: Int -> when {
             q in 1..420 -> 360; q in 421..600 -> 480; q in 601..760 -> 720; else -> 0
         } }
-        val chosen = mutableListOf<Triple<String, Int, String>>()
+        val chosen = mutableListOf<Found>()
         for (target in listOf(360, 480, 720)) {
-            found.filter { bucket(it.second) == target }
-                .distinctBy { it.third }.forEach { chosen.add(it) }
+            validated.filter { bucket(it.quality) == target }
+                .distinctBy { it.server }.forEach { chosen.add(it) }
         }
-        if (chosen.isEmpty() && found.isNotEmpty()) {
-            val lowest = found.filter { it.second > 0 }.minByOrNull { it.second } ?: found.first()
+        if (chosen.isEmpty() && validated.isNotEmpty()) {
+            val lowest = validated.filter { it.quality > 0 }
+                .minByOrNull { it.quality } ?: validated.first()
             emit(callback, lowest, " (fallback)")
             return true
         }
-        chosen.sortedBy { bucket(it.second) }.forEach { emit(callback, it, "") }
+        chosen.sortedBy { bucket(it.quality) }.forEach { emit(callback, it, "") }
         if (chosen.isEmpty()) {
-            // DEBUG only when zero playable links: names template, servers
-            // tried, hosts and failure step so the next fix is diagnosed.
-            callback(newExtractorLink(name,
-                "DEBUG no-links " + debug.toString() + " data=" + data,
-                data, ExtractorLinkType.VIDEO) {
-                this.quality = Qualities.Unknown.value
-            })
+            // DEBUG only when zero playable links, with per-server reasons.
+            emitDebug(callback, "no-links " + debug.toString() + " data=" + data)
         }
         return true
     }
 
+    // DEBUG as TWO inert links: a single link auto-plays in CloudStream
+    // (that was the 3003 toast hiding the reason); two links open the
+    // picker so the failure step is readable/screenshot-able. The URL is
+    // inert (.invalid) — never a watch/embed page emitted as VIDEO.
+    private suspend fun emitDebug(callback: (ExtractorLink) -> Unit, text: String) {
+        val clean = text.replace(Regex("\\s+"), " ").take(700)
+        val half = (clean.length + 1) / 2
+        callback(newExtractorLink(name, "DEBUG 1/2 " + clean.take(half),
+            "https://debug.invalid/no-links-1.m3u8", ExtractorLinkType.M3U8) {
+            this.quality = Qualities.Unknown.value
+        })
+        callback(newExtractorLink(name, "DEBUG 2/2 " + clean.drop(half),
+            "https://debug.invalid/no-links-2.m3u8", ExtractorLinkType.M3U8) {
+            this.quality = Qualities.Unknown.value
+        })
+    }
+
+    private suspend fun validateFound(
+        found: List<Found>, debug: StringBuilder
+    ): List<Found> {
+        val out = mutableListOf<Found>()
+        for (item in found.distinctBy { it.url }.take(16)) {
+            val path = try { java.net.URL(item.url).path.lowercase() }
+                catch (e: Exception) { "" }
+            try {
+                if (path.endsWith(".m3u8")) {
+                    val probeH = if (item.headers.keys.any { it.equals("User-Agent", true) })
+                        item.headers else item.headers + ("User-Agent" to USER_AGENT)
+                    val resp = app.get(item.url, referer = enc(item.referer),
+                        headers = probeH)
+                    val text = resp.text
+                    if (resp.code !in 200..299 || !text.contains("#EXTM3U")) {
+                        debug.append(" probeFail:").append(item.server)
+                            .append(":").append(resp.code)
+                        continue
+                    }
+                    val variants = mutableListOf<Found>()
+                    val lines = text.lines()
+                    for (i in lines.indices) {
+                        val line = lines[i].trim()
+                        if (!line.startsWith("#EXT-X-STREAM-INF")) continue
+                        val uri = lines.drop(i + 1).firstOrNull {
+                            it.isNotBlank() && !it.startsWith("#")
+                        }?.trim() ?: continue
+                        val height = Regex("RESOLUTION=\\d+x(\\d+)").find(line)
+                            ?.groupValues?.get(1)?.toIntOrNull()
+                            ?: qualityOf(uri).takeIf { it > 0 } ?: continue
+                        val resolved = try {
+                            java.net.URL(java.net.URL(item.url), uri).toString()
+                        } catch (e: Exception) { continue }
+                        variants.add(item.copy(url = resolved, quality = height))
+                    }
+                    if (variants.isNotEmpty()) out.addAll(variants) else out.add(item)
+                } else {
+                    // mp4 / get_video: bounded range probe, never download
+                    // the whole file; HTML error pages are dropped.
+                    val probeHeaders = item.headers.toMutableMap()
+                    probeHeaders["Range"] = "bytes=0-2047"
+                    val resp = app.get(item.url, referer = enc(item.referer),
+                        headers = probeHeaders)
+                    val ctype = (resp.headers["Content-Type"] ?: "").lowercase()
+                    val head = resp.body.byteStream().use { input ->
+                        val buf = ByteArray(2048)
+                        var read = 0
+                        while (read < buf.size) {
+                            val n = input.read(buf, read, buf.size - read)
+                            if (n < 0) break
+                            read += n
+                        }
+                        buf.copyOf(read)
+                    }
+                    val isFtyp = head.size > 8 &&
+                        String(head, 4, 4, Charsets.US_ASCII) == "ftyp"
+                    if (resp.code in 200..299 &&
+                        (isFtyp || ctype.contains("video") ||
+                            ctype.contains("octet-stream"))) {
+                        out.add(item)
+                    } else {
+                        debug.append(" probeFail:").append(item.server)
+                            .append(":").append(resp.code)
+                    }
+                }
+            } catch (e: Exception) {
+                debug.append(" probeFail:").append(item.server)
+                    .append(":").append(e.javaClass.simpleName)
+            }
+        }
+        return out.distinctBy { it.url }
+    }
+
     private fun collectStreams(html: String, referer: String, server: String,
-                               found: MutableList<Triple<String, Int, String>>) {
-        Regex("https?://[^\"'\\s<>]+\\.(?:m3u8|mp4)(?:\\?[^\"'\\s<>]*)?")
-            .findAll(html).forEach { m ->
-                val u = m.value.replace("\\/", "/")
-                if (found.none { it.first == u }) found.add(Triple(u, qualityOf(u, html), server))
+                               found: MutableList<Found>) {
+        // Require a real path ending in .m3u8/.mp4. The old regex matched
+        // "https://www.mp4" inside mp4upload's own domain and emitted
+        // that bogus URL; the player spun on it forever.
+        val clean = html.replace("\\/", "/").replace("&amp;", "&")
+        Regex("https?://[^\"'\\s<>]+/[^\"'\\s<>]*\\.(?:m3u8|mp4)(?:\\?[^\"'\\s<>]*)?")
+            .findAll(clean).forEach { m ->
+                val u = m.value.trimEnd('.', ',', ';', ')', ']')
+                val path = try { java.net.URL(u).path.lowercase() }
+                    catch (e: Exception) { return@forEach }
+                if (!path.endsWith(".m3u8") && !path.endsWith(".mp4")) return@forEach
+                if (found.none { it.url == u })
+                    found.add(Found(u, qualityOf(u), server, referer))
             }
     }
 
@@ -645,14 +825,30 @@ class EgybesttvProvider : MainAPI() {
         try { java.net.URL(url).host.substringBefore(".") } catch (e: Exception) { "Server" }
 
     private suspend fun emit(callback: (ExtractorLink) -> Unit,
-                             item: Triple<String, Int, String>, suffix: String) {
-        val q = if (item.second > 0) item.second else Qualities.Unknown.value
+                             item: Found, suffix: String) {
+        val q = if (item.quality > 0) item.quality else Qualities.Unknown.value
+        val label = when {
+            item.quality in 1..420 -> 360
+            item.quality in 421..600 -> 480
+            item.quality in 601..760 -> 720
+            item.quality > 760 -> item.quality
+            else -> 0
+        }
         callback(newExtractorLink(
-            name, name + " - " + item.third + " (" + q + "p)" + suffix, item.first,
-            if (item.first.contains(".m3u8")) ExtractorLinkType.M3U8 else ExtractorLinkType.VIDEO
+            name,
+            name + " - " + item.server +
+                (if (label > 0) " (" + label + "p)" else " (Auto)") + suffix,
+            item.url,
+            if (item.url.lowercase().contains(".m3u8")) ExtractorLinkType.M3U8
+            else ExtractorLinkType.VIDEO
         ) {
-            this.referer = enc(mainUrl)
+            // Embed page as referer (CDNs check it), extractor headers kept.
+            this.referer = enc(item.referer)
             this.quality = q
+            val safeHeaders = item.headers.mapValues { (k, v) ->
+                if (k.equals("Referer", ignoreCase = true)) enc(v) else v
+            }
+            if (safeHeaders.isNotEmpty()) this.headers = safeHeaders
         })
     }
 }
