@@ -1,5 +1,4 @@
-version = 1
-
+version = 2
 cloudstream {
     description = "abdo_vid provider for CloudStream (https://vid.mycima.cc)"
     authors = listOf("abdo_vid")
