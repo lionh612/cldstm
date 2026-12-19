@@ -1,494 +1,236 @@
 package com.tuktukcinema
 
-import com.lagradost.cloudstream3.*
+import com.fasterxml.jackson.databind.JsonNode
+import com.fasterxml.jackson.databind.ObjectMapper
+import com.lagradost.cloudstream3.Episode
+import com.lagradost.cloudstream3.HomePageResponse
+import com.lagradost.cloudstream3.LoadResponse
+import com.lagradost.cloudstream3.MainAPI
+import com.lagradost.cloudstream3.MainPageRequest
+import com.lagradost.cloudstream3.SearchResponse
+import com.lagradost.cloudstream3.SubtitleFile
+import com.lagradost.cloudstream3.TvType
+import com.lagradost.cloudstream3.USER_AGENT
+import com.lagradost.cloudstream3.app
+import com.lagradost.cloudstream3.mainPageOf
+import com.lagradost.cloudstream3.newEpisode
+import com.lagradost.cloudstream3.newHomePageResponse
+import com.lagradost.cloudstream3.newMovieLoadResponse
+import com.lagradost.cloudstream3.newMovieSearchResponse
+import com.lagradost.cloudstream3.newTvSeriesLoadResponse
+import com.lagradost.cloudstream3.newTvSeriesSearchResponse
+import com.lagradost.cloudstream3.network.CloudflareKiller
 import com.lagradost.cloudstream3.utils.ExtractorLink
 import com.lagradost.cloudstream3.utils.ExtractorLinkType
 import com.lagradost.cloudstream3.utils.Qualities
 import com.lagradost.cloudstream3.utils.loadExtractor
 import com.lagradost.cloudstream3.utils.newExtractorLink
+import org.jsoup.Jsoup
+import org.jsoup.nodes.Document
+import org.jsoup.nodes.Element
+import org.jsoup.select.Elements
+import java.net.URL
 import java.net.URLEncoder
 
 // TODO: لم تُكتشف مضيفات embed في العينة؛ تتبّع سلسلة المشاهدة يدويًا.
 
+// قالب WP REST + Cloudflare (منقول من tuktukcinemas_abdo اليدوية المجرّبة):
+// التصفح/البحث/التفاصيل/تجميع الحلقات من WP REST API (مش محجوب)، وصفحة
+// المشاهدة عبر CloudflareKiller، وفك تشفير server--item[data-link]، وكشط
+// الـembed (packed JS) قبل loadExtractor، وفحص الروابط قبل التسليم،
+// وجودات 360/480/720 بالترتيب. صفحة حلقة عمرها ما تبقى Movie.
 class TuktukcinemaProvider : MainAPI() {
     override var mainUrl = "https://tuktukcinema.top"
     override var name = "abdo_tuktukcinema"
-    override val hasMainPage = true
     override var lang = "ar"
     override val supportedTypes = setOf(TvType.Movie, TvType.TvSeries, TvType.Anime)
+    override val hasMainPage = true
+    override val hasDownloadSupport = true
+
+    private val interceptor = CloudflareKiller()
+    private val mapper = ObjectMapper()
+    private val sectionQueryCache = mutableMapOf<String, String?>()
 
     override val mainPage = mainPageOf(
-        mainUrl + "/recent" to "المضاف حديثًا",
-        mainUrl + "/category/movies-2" to "أفلام",
-        mainUrl + "/sercat/مسلسلات-اجنبي" to "مسلسلات أجنبي",
-        mainUrl + "/sercat/مسلسلات-تركي" to "مسلسلات تركية",
-        mainUrl + "/sercat/مسلسلات-أسيوي" to "مسلسلات أسيوي",
-        mainUrl + "/sercat/قائمة-الانمي" to "أنميات",
-        mainUrl + "/category/series-1" to "أخر الحلقات المضافة",
-        mainUrl + "/channel/full-series-1" to "مسلسلات كاملة",
-        mainUrl + "/channel/series-netflix-2" to "مسلسلات نتفلكس",
-        mainUrl + "/most-viewed" to "الأكثر مشاهدة",
-        mainUrl + "/channel/film-netflix-1" to "أفلام نتفلكس",
-        mainUrl + "/popular-movies" to "يعرض في السينما"
+        "3,5,6,7,8,1521566,221258,221316,225978,283152,221271,238759" to "المضاف حديثًا",
+        "3" to "أفلام أجنبي",
+        "5" to "أفلام هندي",
+        "6" to "أفلام أسيوي",
+        "7" to "أفلام تركي",
+        "1521566" to "أفلام مدبلجة",
+        "8" to "أفلام أنمي",
+        "221258" to "حلقات أجنبي",
+        "221316" to "حلقات تركي",
+        "225978" to "حلقات أسيوي",
+        "283152" to "حلقات هندي",
+        "221271" to "أنمي مترجم",
+        "238759" to "برامج تلفزيونية",
+        "1558902" to "مسلسلات قصيرة"
     )
 
-    private fun enc(url: String): String =
-        url.replace(" ", "%20").map { c ->
-            if (c.code > 127) URLEncoder.encode(c.toString(), "UTF-8") else c.toString()
-        }.joinToString("")
+    // ---------------------------------------------------------------- REST
 
-    private fun abs(href: String): String = when {
-        href.startsWith("http") -> href
-        href.startsWith("//") -> "https:" + href
-        href.startsWith("/") -> mainUrl + href
-        else -> mainUrl + "/" + href
+    private suspend fun restJson(path: String): JsonNode? {
+        val response = runCatching {
+            app.get(mainUrl + "/wp-json/wp/v2/" + path,
+                headers = mapOf("User-Agent" to USER_AGENT, "Accept" to "application/json"),
+                referer = enc(mainUrl + "/"))
+        }.getOrNull() ?: return null
+        if (response.code !in 200..299) return null
+        return runCatching { mapper.readTree(response.text) }.getOrNull()
     }
 
-
-    // Site <title> from inspection: a card whose title IS the site title is
-    // the homepage/logo card, never a real title (egybesttv repeated it first
-    // in every section).
-    private val siteTitle = "توك توك سينما | TukTukCinema مشاهده وتحميل افلام ومسلسلات"
-
-    private fun normTitle(t: String): String =
-        t.lowercase().replace(Regex("[^\\p{L}\\p{N}]+"), " ").replace(Regex("\\s+"), " ").trim()
-
-    private fun isSiteTitleCard(title: String): Boolean {
-        val t = normTitle(title)
-        if (t.isEmpty()) return true
-        if (t == "home" || t == "homepage" || t == "الرئيسية" || t == "الصفحة الرئيسية") return true
-        val s = normTitle(siteTitle)
-        if (s.isEmpty()) return false
-        if (t == s) return true
-        // Site titles look like "Name | tagline...": card alt often carries the
-        // whole thing or just the name part.
-        val namePart = normTitle(siteTitle.substringBefore("|").substringBefore("-").substringBefore("–"))
-        if (namePart.length >= 3 && (t == namePart || t.startsWith(s))) return true
-        return false
+    private suspend fun restPosts(query: String): List<JsonNode> {
+        val root: JsonNode = restJson("posts?" + query + "&_fields=" + POST_FIELDS)
+            ?: return emptyList()
+        if (!root.isArray) return emptyList()
+        val posts = mutableListOf<JsonNode>()
+        for (node: JsonNode in root) posts.add(node)
+        return posts
     }
 
-    private data class Card(val title: String, val url: String, val poster: String?)
-
-    // Real poster attrs beat lazy placeholders (egybesttv: src=src-default
-    // placeholder, data-img=<real poster>); logo/placeholder images skipped.
-    private fun isPlaceholderPoster(url: String?): Boolean {
-        if (url.isNullOrBlank()) return true
-        val u = url.lowercase()
-        if (u.startsWith("data:")) return true
-        return listOf("logo", "favicon", "placeholder", "no-image", "noimage",
-            "no_image", "default", "blank", "spacer", "transparent", "1x1",
-            "loading", "lazy-load", "avatar", "film-strip", "filmstrip")
-            .any { u.contains(it) }
+    private suspend fun restPost(id: Int): JsonNode? {
+        val node: JsonNode = restJson("posts/" + id + "?_fields=" + POST_FIELDS) ?: return null
+        return node.takeIf { it.has("id") }
     }
 
-    private fun pickPoster(block: String): String? {
-        val attrs = listOf("data-img", "data-src", "data-lazy-src", "data-echo",
-            "data-original", "data-image", "data-lazy", "data-bg",
-            "data-srcset", "srcset", "src")
-        for (attr in attrs) {
-            for (m in Regex(attr + "=[\"']([^\"']+)[\"']", RegexOption.IGNORE_CASE).findAll(block)) {
-                var v = m.groupValues[1].trim().replace("&amp;", "&")
-                if (attr.endsWith("srcset"))
-                    v = v.split(",").lastOrNull()?.trim()?.substringBefore(" ") ?: continue
-                if (!isPlaceholderPoster(v)) return abs(v)
+    /** Section data is either category ids ("3,5") or an HTML section path
+     *  ("/category/movies-2", "/sercat/<slug>"): resolve the slug to a
+     *  taxonomy term id over REST, cached; null = latest posts. */
+    private suspend fun sectionQuery(data: String): String? {
+        if (Regex("^[0-9,]+$").matches(data)) return "categories=" + data
+        if (sectionQueryCache.containsKey(data)) return sectionQueryCache[data]
+        var resolved: String? = null
+        val parts = data.trim('/').split("/").filter { it.isNotEmpty() }
+        val slug = parts.lastOrNull() ?: ""
+        val tax = parts.firstOrNull() ?: ""
+        if (slug.isNotEmpty()) {
+            val encSlug = URLEncoder.encode(slug, "UTF-8")
+            val tries = mutableListOf<Pair<String, String>>()
+            if (tax.isNotEmpty() && tax != "category" && tax != "categories")
+                tries.add(tax to tax)
+            tries.add("categories" to "categories")
+            for ((endpoint, param) in tries) {
+                val terms = restJson(endpoint + "?slug=" + encSlug + "&_fields=id")
+                val id = if (terms != null && terms.isArray && terms.size() > 0)
+                    terms.get(0).path("id").asInt(0) else 0
+                if (id > 0) { resolved = param + "=" + id; break }
             }
         }
-        val bg = Regex("background-image\\s*:\\s*url\\([\"']?([^\"')]+)", RegexOption.IGNORE_CASE)
-            .find(block)?.groupValues?.get(1)?.trim()?.replace("&amp;", "&")
-        if (bg != null && !isPlaceholderPoster(bg)) return abs(bg)
-        return null
-    }
-
-    private fun parseCards(html: String): List<Card> {
-        val out = mutableListOf<Card>()
-        val seen = mutableSetOf<String>()
-        val re = Regex(
-            "<a[^>]+href=[\"']([^\"']+)[\"'][^>]*>(.*?)</a>",
-            setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)
-        )
-        for (m in re.findAll(html)) {
-            val block = m.value
-            val rawHref = m.groupValues[1].trim()
-            if (rawHref.startsWith("#") || rawHref.startsWith("javascript")) continue
-            val href = abs(rawHref)
-            // External-host links are ads/parked pages, never title cards.
-            val hrefHost = try { java.net.URL(href).host } catch (e: Exception) { "" }
-            val mainHost = try { java.net.URL(mainUrl).host } catch (e: Exception) { "" }
-            if (hrefHost.isNotEmpty() && mainHost.isNotEmpty() && hrefHost != mainHost &&
-                !hrefHost.endsWith("." + mainHost.removePrefix("www."))) continue
-            // Exclude homepage/logo card and category/nav links.
-            val path = href.removePrefix(mainUrl).substringBefore("?").substringBefore("#")
-            if (path.length <= 1) continue
-            if (Regex("(^|/)(category|categories|cat|channel|tag|genre|section|main|home|login|register|search|page)(/|$)",
-                    RegexOption.IGNORE_CASE).containsMatchIn(path)) continue
-            if (!block.contains("<img", true) && !block.contains("background-image", true) &&
-                !Regex("data-(?:img|src|echo|image|bg)=[\"']https?://", RegexOption.IGNORE_CASE).containsMatchIn(block)) continue
-            val poster = pickPoster(block)
-            // No real poster + logo/placeholder/default image = logo/home card.
-            if (poster == null && Regex("logo|favicon|placeholder|no-image|default|avatar",
-                    RegexOption.IGNORE_CASE).containsMatchIn(block)) continue
-            if (!seen.add(href)) continue
-            val title = Regex("alt=[\"']([^\"']+)[\"']", RegexOption.IGNORE_CASE)
-                .find(block)?.groupValues?.get(1)
-                ?: Regex("<h[1-6][^>]*>(.*?)</h[1-6]>",
-                    setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
-                    .find(block)?.groupValues?.get(1)?.replace(Regex("<[^>]+>"), " ")
-                ?: Regex("<(?:div|span|p)[^>]+class=[\"'][^\"']*(?:title|caption|name)[^\"']*[\"'][^>]*>([\\s\\S]*?)</(?:div|span|p)>",
-                    RegexOption.IGNORE_CASE).find(block)?.groupValues?.get(1)
-                    ?.replace(Regex("<[^>]+>"), " ")
-                ?: Regex("<strong[^>]*>([\\s\\S]*?)</strong>", RegexOption.IGNORE_CASE)
-                    .find(block)?.groupValues?.get(1)?.replace(Regex("<[^>]+>"), " ")
-                ?: Regex("title=[\"']([^\"']+)[\"']", RegexOption.IGNORE_CASE)
-                    .find(block)?.groupValues?.get(1)
-                ?: continue
-            val cleanTitle = title.replace(Regex("\\s+"), " ").trim()
-            if (cleanTitle.length < 2 || cleanTitle.contains("+18")) continue
-            if (isSiteTitleCard(cleanTitle)) continue
-            out.add(Card(cleanTitle, href, poster))
-        }
-        // Overlay-sibling cards: poster <img> then empty overlay <a>
-        // (anime4up/vidbox style); title from img alt.
-        val overlay = Regex(
-            "<img[^>]+>\\s*(?:<[^>]+>\\s*)*<a[^>]+href=[\"']([^\"']+)[\"'][^>]*>\\s*</a>",
-            setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
-        for (m in overlay.findAll(html)) {
-            val href = abs(m.groupValues[1].trim())
-            val path = href.removePrefix(mainUrl).substringBefore("?").substringBefore("#")
-            if (path.length <= 1 || !seen.add(href)) continue
-            if (Regex("(^|/)(category|categories|cat|channel|tag|genre|section|main|home|login|register|search|page|all-content|live|browse)(/|$)",
-                    RegexOption.IGNORE_CASE).containsMatchIn(path)) continue
-            val img = Regex("<img[^>]+>", RegexOption.IGNORE_CASE).find(m.value)?.value ?: continue
-            val poster = pickPoster(img) ?: continue
-            val t = Regex("alt=[\"']([^\"']+)[\"']", RegexOption.IGNORE_CASE)
-                .find(img)?.groupValues?.get(1)?.replace(Regex("\\s+"), " ")?.trim() ?: continue
-            if (t.length < 2 || t.contains("+18") || isSiteTitleCard(t)) continue
-            out.add(Card(t, href, poster))
-        }
-        // Sibling pairing: <img alt="Poster for X"> + separate title anchor
-        // with matching text (stardima style).
-        val imgAlt = Regex("<img[^>]+alt=[\"'](?:Poster for )?([^\"']{2,})[\"'][^>]*>", RegexOption.IGNORE_CASE)
-        for (m in imgAlt.findAll(html)) {
-            val altTitle = cleanText(m.groupValues[1])
-            val poster = pickPoster(m.value) ?: continue
-            val window = html.substring(m.range.last, minOf(html.length, m.range.last + 3000))
-            val a = Regex("<a[^>]+href=[\"']([^\"']+)[\"'][^>]*>([\\s\\S]*?)</a>",
-                setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
-                .findAll(window).firstOrNull { cleanText(it.groupValues[2]).equals(altTitle, true) } ?: continue
-            val href = abs(a.groupValues[1].trim())
-            val path = href.removePrefix(mainUrl).substringBefore("?").substringBefore("#")
-            if (path.length <= 1 || !seen.add(href)) continue
-            if (Regex("(^|/)(category|categories|cat|channel|tag|genre|section|main|home|login|register|search|page|all-content|live|browse)(/|$)",
-                    RegexOption.IGNORE_CASE).containsMatchIn(path)) continue
-            if (altTitle.length < 2 || altTitle.contains("+18") || isSiteTitleCard(altTitle)) continue
-            out.add(Card(altTitle, href, poster))
-        }
-        // Text-only cards (alooytv series-card): no poster, title in anchor.
-        val textCard = Regex("<div[^>]+class=[\"'][^\"']*(?:series-card|movie-card|title-card)[^\"']*[\"'][^>]*>\\s*<a[^>]+href=[\"']([^\"']+)[\"'][^>]*>([\\s\\S]*?)</a>",
-            setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
-        for (m in textCard.findAll(html)) {
-            val href = abs(m.groupValues[1].trim())
-            val path = href.removePrefix(mainUrl).substringBefore("?").substringBefore("#")
-            if (path.length <= 1 || !seen.add(href)) continue
-            val lastSeg = path.trim('/').substringAfterLast('/').lowercase()
-            if (lastSeg in setOf("series", "movies", "films", "anime", "shows")) continue
-            val t = cleanText(m.groupValues[2].substringBefore("<span"))
-            if (t.length < 2 || t.contains("+18") || isSiteTitleCard(t)) continue
-            out.add(Card(t, href, null))
-        }
-        return out
+        sectionQueryCache[data] = resolved
+        return resolved
     }
 
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
-        val url = if (page <= 1) request.data else request.data.trimEnd('/') + "/page/" + page + "/"
-        val html = app.get(url, referer = enc(mainUrl)).text
-        val items = parseCards(html).map {
-            newMovieSearchResponse(it.title, it.url, TvType.Movie) { posterUrl = it.poster }
-        }
-        return newHomePageResponse(request.name, items, hasNext = items.isNotEmpty())
+        val filter = sectionQuery(request.data)
+        val posts = restPosts("per_page=30&page=" + page.coerceAtLeast(1) +
+            (if (filter != null) "&" + filter else "") + "&orderby=date&order=desc")
+        val home = posts.mapNotNull { it.toSearchResponse() }.distinctBy { it.url }
+        return newHomePageResponse(request.name, home, hasNext = posts.size >= 30)
     }
 
     override suspend fun search(query: String): List<SearchResponse> {
-        val q = URLEncoder.encode(query, "UTF-8")
-        val url = mainUrl + "/?s=%s".replace("%s", q)
-        val html = app.get(url, referer = enc(mainUrl)).text
-        return parseCards(html).map {
-            newMovieSearchResponse(it.title, it.url, TvType.Movie) { posterUrl = it.poster }
-        }
+        val encoded = URLEncoder.encode(query.trim(), "UTF-8")
+        return restPosts("per_page=30&search=" + encoded)
+            .mapNotNull { it.toSearchResponse() }
+            .distinctBy { it.url }
     }
 
-    // ---- detail scoping (v2.4): related/recommended/sidebar cards must
-    // never leak into poster, episodes or servers of THIS title. On
-    // egybesttv a film page's "latest episodes" cards made the film a
-    // series with unrelated episodes that played other titles.
-    private fun cleanText(raw: String?): String = (raw ?: "")
-        .replace(Regex("<script[\\s\\S]*?</script>", RegexOption.IGNORE_CASE), " ")
-        .replace(Regex("<style[\\s\\S]*?</style>", RegexOption.IGNORE_CASE), " ")
-        .replace(Regex("<[^>]+>"), " ")
-        .replace("&nbsp;", " ").replace("&amp;", "&").replace("&quot;", "\"")
-        .replace("&#039;", "'").replace("&apos;", "'")
-        .replace(Regex("\\s+"), " ").trim()
+    // -------------------------------------------------------------- detail
 
-    private fun metaContent(html: String, key: String): String? =
-        Regex("(?:property|name)=[\"']" + Regex.escape(key) + "[\"'][^>]*content=[\"']([^\"']*)[\"']",
-            RegexOption.IGNORE_CASE).find(html)?.groupValues?.get(1)
-            ?: Regex("content=[\"']([^\"']*)[\"'][^>]*(?:property|name)=[\"']" + Regex.escape(key) + "[\"']",
-                RegexOption.IGNORE_CASE).find(html)?.groupValues?.get(1)
+    override suspend fun load(url: String): LoadResponse? {
+        val post: JsonNode = resolvePost(url) ?: return null
+        val id: Int = post.path("id").asInt(0)
+        val rawTitle: String = htmlText(post.path("title").path("rendered").asText(""))
+        if (id <= 0 || rawTitle.isBlank()) return null
+        val link: String = post.path("link").asText(mainUrl + "/?p=" + id)
+        val poster: String? = posterOf(post)
+        val plot: String? = htmlText(post.path("content").path("rendered").asText(""))
+            .takeIf { it.isNotBlank() }
+        val year: Int? = YEAR_REGEX.find(rawTitle)?.value?.toIntOrNull()
+        val type: TvType = typeOf(post.intList("categories"), rawTitle, link)
+        val loadUrl = link + "#tt-" + id
 
-    private fun relatedCut(html: String, from: Int): Int {
-        val markers = listOf("related-posts", "relatedposts", "related_posts",
-            "recommended", "similar-posts", "sidebar", "latest-episodes",
-            "recent-posts", "postSlider", "slideItem", "أحدث الحلقات",
-            "المضاف حديثًا", "أحدث الإضافات", "جديد الموقع", "ذات صلة", "قد يعجبك", "مقترحات")
-        return markers.map { html.indexOf(it, from, ignoreCase = true) }
-            .filter { it > from }.minOrNull() ?: html.length
-    }
-
-    private fun tagMarkerIndex(html: String, names: List<String>): Int? {
-        // class/id attributes only: the same names appear in <style> CSS at
-        // the top of egybesttv pages and must not anchor the scope there.
-        var best: Int? = null
-        for (name in names) {
-            val m = Regex("(?:class|id)=[\"'][^\"']*" + Regex.escape(name),
-                RegexOption.IGNORE_CASE).find(html) ?: continue
-            if (best == null || m.range.first < best) best = m.range.first
-        }
-        return best
-    }
-
-    private fun detailScope(html: String): String {
-        val tagStart = tagMarkerIndex(html, listOf("postImg", "postCover", "mainContent"))
-        val h1 = html.indexOf("<h1", ignoreCase = true).takeIf { it >= 0 }
-        val start = listOfNotNull(tagStart, h1).minOrNull() ?: 0
-        val end = relatedCut(html, start + 300)
-        return html.substring(start, maxOf(end, start))
-    }
-
-    private fun watchScope(html: String): String {
-        val markers = listOf("watch-servers-list", "servList", "blockWatch",
-            "postPlayer", "streamNames", "watch-servers", "server-list",
-            "servers-list", "player-servers", "watchServers", "getEmbed",
-            "modern-player", "fullscreen-clickable", "serversList")
-        val idx = tagMarkerIndex(html, markers)
-        if (idx == null) return html.substring(0, relatedCut(html, 0))
-        val start = maxOf(0, idx - 1200)
-        val end = minOf(relatedCut(html, idx + 300), idx + 40000, html.length)
-        return html.substring(start, maxOf(end, idx))
-    }
-
-    private fun detailTitle(html: String, scope: String): String {
-        // Best h1: logo h1 ("Cima4u"/"TopCinema") must not beat post-title.
-        val og = cleanText(metaContent(html, "og:title"))
-        val h1s = Regex("<h1[^>]*>([\\s\\S]*?)</h1>", RegexOption.IGNORE_CASE)
-            .findAll(scope).map { cleanText(it.groupValues[1]) }
-            .filter { it.length >= 2 && !isSiteTitleCard(it) &&
-                !Regex("تسجيل الدخول|إنشاء حساب|login|sign in|register", RegexOption.IGNORE_CASE).containsMatchIn(it) }
-            .toList()
-        // Prefer h1 that appears in og:title (login-modal/logo h1s do not).
-        var t = h1s.filter { og.isNotEmpty() && normTitle(og).contains(normTitle(it)) }
-            .maxByOrNull { it.length } ?: h1s.maxByOrNull { it.length } ?: ""
-        if (t.isBlank() || isSiteTitleCard(t)) t = og.ifBlank { t }
-        if (t.isBlank()) t = cleanText(
-            Regex("<title[^>]*>([\\s\\S]*?)</title>", RegexOption.IGNORE_CASE)
-                .find(html)?.groupValues?.get(1))
-        // Strip site suffix: "Title | Site | tagline", "Title - Site"
-        t = t.substringBefore(" | ").trim()
-        val siteName = normTitle(siteTitle.substringBefore("|").substringBefore("-"))
-        if (siteName.isNotEmpty()) {
-            for (sep in listOf(" - ", " – ", " — ")) {
-                val tail = t.substringAfterLast(sep, "")
-                if (tail.isNotEmpty() && normTitle(tail) == siteName)
-                    t = t.substringBeforeLast(sep).trim()
-            }
-        }
-        return t.ifBlank { name }
-    }
-
-    private fun detailPoster(html: String, scope: String, title: String): String? {
-        // 1) Main cover img (postImg/poster/cover class or alt == title):
-        //    real attrs first via pickPoster (data-img/data-src before src).
-        val core = normTitle(title)
-        val imgs = Regex("<img[^>]*>", RegexOption.IGNORE_CASE).findAll(scope).map { it.value }.toList()
-        val ranked = imgs.sortedByDescending { tag ->
-            val low = tag.lowercase()
-            var score = 0
-            if (low.contains("postimg") || low.contains("wp-post-image") ||
-                low.contains("poster") || low.contains("cover")) score += 4
-            val alt = Regex("alt=[\"']([^\"']*)[\"']", RegexOption.IGNORE_CASE)
-                .find(tag)?.groupValues?.get(1) ?: ""
-            if (core.isNotEmpty() && normTitle(alt) == core) score += 4
-            if (low.contains("actor") || low.contains("user.png") ||
-                low.contains("avatar")) score -= 8
-            score
-        }
-        for (tag in ranked) {
-            val low = tag.lowercase()
-            if (low.contains("actor") || low.contains("user.png")) continue
-            pickPoster(tag)?.let { return it }
-        }
-        // 2) og:image only if it is a real poster, not the site logo.
-        metaContent(html, "og:image")?.let { og ->
-            if (!isPlaceholderPoster(og)) return abs(og.replace("&amp;", "&"))
-        }
-        // 3) First real poster in the scoped detail area.
-        return pickPoster(scope.substringBefore("watch-servers-list"))
-    }
-
-    private fun detailPlot(html: String, scope: String): String? {
-        val p = Regex("<p[^>]+class=[\"'][^\"']*(?:description|story|plot|synopsis|summary)[^\"']*[\"'][^>]*>([\\s\\S]*?)</p>",
-            RegexOption.IGNORE_CASE).find(scope)?.groupValues?.get(1)
-        var plot = cleanText(p)
-        if (plot.length < 30) plot = cleanText(metaContent(html, "og:description")
-            ?: metaContent(html, "description"))
-        plot = plot.replace(Regex("^\\([^)]{1,30}\\)\\s*"), "").trim()
-        return plot.takeIf { it.length >= 20 }
-    }
-
-    private fun titleTokens(title: String): Set<String> {
-        val stop = setOf("فيلم", "مسلسل", "انمي", "أنمي", "مترجم", "مترجمة",
-            "مدبلج", "مدبلجة", "الحلقة", "حلقة", "الموسم", "كامل", "كاملة",
-            "جميع", "المواسم", "movie", "series", "episode", "season",
-            "watch", "online", "hd", "full")
-        return normTitle(title).split(" ")
-            .filter { it.length >= 3 && it !in stop && !it.all { c -> c.isDigit() } }
-            .toSet()
-    }
-
-    private data class Ep(val href: String, val season: Int, val episode: Int)
-
-    private fun scopedEpisodes(html: String, scope: String, url: String, title: String): List<Ep> {
-        val ogType = (metaContent(html, "og:type") ?: "").lowercase()
-        val movieEvidence = ogType.contains("video.movie") ||
-            title.trim().startsWith("فيلم") || url.contains("/movies/")
-        val seriesEvidence = ogType.contains("tv") ||
-            title.trim().startsWith("مسلسل") || url.contains("/series/")
-        val tokens = titleTokens(title)
-        val currentPath = try {
-            java.net.URLDecoder.decode(
-                java.net.URL(url).path, "UTF-8").trimEnd('/')
-        } catch (e: Exception) { "" }
-        // Explicit episode containers (not latest/related lists).
-        val containerRanges = mutableListOf<IntRange>()
-        for (m in Regex("(?:class|id)=[\"'][^\"']*(?:episodes-list|episode-list|episodesList|season-list|seasons|episodes)[^\"']*[\"']",
-                RegexOption.IGNORE_CASE).findAll(scope)) {
-            val around = scope.substring(maxOf(0, m.range.first - 200),
-                minOf(scope.length, m.range.first + 200)).lowercase()
-            if (around.contains("latest") || around.contains("recent") ||
-                around.contains("related")) continue
-            containerRanges.add(m.range.first..minOf(scope.length, m.range.first + 30000))
-        }
-        val out = mutableListOf<Ep>()
-        val anchorRe = Regex("<a[^>]+href=[\"']([^\"']+)[\"'][^>]*>([\\s\\S]*?)</a>",
-            RegexOption.IGNORE_CASE)
-        for (m in anchorRe.findAll(scope)) {
-            val block = m.value
-            val low = block.lowercase()
-            // Cards (related/latest/sidebar) are never episode links.
-            if (low.contains("postblock") || low.contains("card") ||
-                low.contains("related") || low.contains("sidebar") ||
-                low.contains("latest") || low.contains("recent")) continue
-            if (low.contains("<img") && low.contains("<h3")) continue
-            val href = abs(m.groupValues[1].trim().replace("&amp;", "&"))
-            val decoded = try { java.net.URLDecoder.decode(href, "UTF-8") }
-                catch (e: Exception) { href }
-            val path = try { java.net.URLDecoder.decode(java.net.URL(href).path, "UTF-8") }
-                catch (e: Exception) { decoded }
-            if (Regex("/(category|tag|genre|actor|director|release-year|language|country|search|page)/",
-                    RegexOption.IGNORE_CASE).containsMatchIn(path)) continue
-            val text = cleanText(m.groupValues[2])
-            val epNum = Regex("الحلقة\\s*(\\d+)").find(text)?.groupValues?.get(1)?.toIntOrNull()
-                ?: Regex("الحلقة[-_ ]?(\\d+)").find(decoded)?.groupValues?.get(1)?.toIntOrNull()
-                ?: Regex("(?:episode|ep)[-_ /]?(\\d+)", RegexOption.IGNORE_CASE)
-                    .find(text + " " + decoded)?.groupValues?.get(1)?.toIntOrNull()
-                ?: Regex("[sS]\\d+[eE](\\d+)").find(decoded)?.groupValues?.get(1)?.toIntOrNull()
-                ?: continue
-            val season = Regex("الموسم\\s*(\\d+)").find(text)?.groupValues?.get(1)?.toIntOrNull()
-                ?: Regex("[sS](\\d+)[eE]\\d+").find(decoded)?.groupValues?.get(1)?.toIntOrNull()
-                ?: 1
-            val inContainer = containerRanges.any { m.range.first in it }
-            val nested = currentPath.isNotEmpty() &&
-                path.trimEnd('/').startsWith(currentPath + "/")
-            val slugTokens = normTitle(path.replace('/', ' ')).split(" ").toSet()
-            val overlap = if (tokens.isEmpty()) 0
-                else tokens.count { it in slugTokens }
-            val sameTitle = tokens.isNotEmpty() &&
-                overlap >= maxOf(1, (tokens.size * 3 + 4) / 5)
-            if (!inContainer && !nested && !sameTitle) continue
-            if (movieEvidence && !inContainer && !nested) continue
-            out.add(Ep(href, season, epNum))
-        }
-        val distinct = out.distinctBy { it.season to it.episode }
-            .sortedWith(compareBy({ it.season }, { it.episode }))
-        // A film must not become a series from stray links: require real
-        // structure evidence (>=2 same-title eps, or series evidence).
-        return when {
-            distinct.size >= 2 -> distinct
-            distinct.size == 1 && seriesEvidence && !movieEvidence -> distinct
-            else -> emptyList()
-        }
-    }
-
-    override suspend fun load(url: String): LoadResponse {
-        val html = app.get(url, referer = enc(mainUrl)).text
-        val scope = detailScope(html)
-        val title = detailTitle(html, scope)
-        val poster = detailPoster(html, scope, title)
-        val plot = detailPlot(html, scope)
-        val episodes = scopedEpisodes(html, scope, url, title)
-        return if (episodes.isNotEmpty()) {
-            newTvSeriesLoadResponse(title, url, TvType.TvSeries,
-                episodes.map { ep ->
-                    newEpisode(ep.href) {
-                        this.name = "الحلقة " + ep.episode
-                        this.season = ep.season
-                        this.episode = ep.episode
-                        this.posterUrl = poster
-                    }
-                }) {
-                posterUrl = poster
-                this.plot = plot
-            }
-        } else {
-            newMovieLoadResponse(title, url, TvType.Movie, url) {
-                posterUrl = poster
+        if (type == TvType.Movie) {
+            return newMovieLoadResponse(cleanTitle(rawTitle), loadUrl, TvType.Movie, id.toString()) {
+                this.posterUrl = poster
+                this.year = year
                 this.plot = plot
             }
         }
-    }
 
-    private fun unpackPacked(html: String): String {
-        // Dean Edwards packer, EVERY block: }('payload',radix,count,
-        // 'dict'.split('|')). The dict sits BEFORE .split('|'); the old
-        // index parsing looked after it and never unpacked uqload at
-        // all, so the real master m3u8 stayed invisible.
-        val out = StringBuilder(html)
-        val blockRe = Regex(
-            "\\}\\('([\\s\\S]*?)',([0-9]+),([0-9]+),'([^']*)'\\.split\\('\\|'\\)")
-        for (m in blockRe.findAll(html)) {
-            val radix = m.groupValues[2].toIntOrNull() ?: continue
-            val dict = m.groupValues[4].split("|")
-            fun decode(word: String): String {
-                val idx = try { word.toInt(radix) } catch (e: Exception) { return word }
-                return if (idx in dict.indices && dict[idx].isNotEmpty()) dict[idx] else word
+        // Episodes of one series share the first tag (verified live on
+        // tuktukcinema). Some seasons have no tags: then search the series
+        // title and keep only exact series-title matches (no foreign eps).
+        val episodes = mutableListOf<Episode>()
+        val seenIds = mutableSetOf<Int>()
+        val tagId: Int = post.intList("tags").firstOrNull() ?: 0
+        if (tagId > 0) {
+            var page = 1
+            while (page <= 10) {
+                val batch = restPosts("per_page=100&page=" + page + "&tags=" + tagId +
+                    "&orderby=date&order=asc")
+                if (batch.isEmpty()) break
+                for (ep: JsonNode in batch) {
+                    if (!isEpisode(ep)) continue
+                    if (seenIds.add(ep.path("id").asInt(0)))
+                        episodes += ep.toEpisode() ?: continue
+                }
+                if (batch.size < 100) break
+                page++
             }
-            out.append("\n").append(
-                Regex("\\b[0-9a-zA-Z]+\\b").replace(m.groupValues[1]) { decode(it.value) })
         }
-        return out.toString()
+        if (episodes.size < 2) {
+            val series = seriesTitle(rawTitle)
+            val found = restPosts("per_page=100&search=" +
+                URLEncoder.encode(series, "UTF-8") + "&orderby=date&order=asc")
+            for (ep: JsonNode in found) {
+                if (!isEpisode(ep)) continue
+                val epTitle = htmlText(ep.path("title").path("rendered").asText(""))
+                if (norm(seriesTitle(epTitle)) != norm(series)) continue
+                if (seenIds.add(ep.path("id").asInt(0)))
+                    episodes += ep.toEpisode() ?: continue
+            }
+        }
+        val episodeList: List<Episode> = episodes
+            .distinctBy { it.season to it.episode }
+            .sortedWith(compareBy({ it.season ?: 1 }, { it.episode ?: 0 }))
+            .ifEmpty {
+                listOf(newEpisode(id.toString()) {
+                    this.name = "الحلقة " + (episodeOf(rawTitle, link) ?: 1)
+                    this.season = seasonOf(rawTitle, link)
+                    this.episode = episodeOf(rawTitle, link) ?: 1
+                    this.posterUrl = poster
+                })
+            }
+
+        return newTvSeriesLoadResponse(seriesTitle(rawTitle), loadUrl, type, episodeList) {
+            this.posterUrl = poster
+            this.year = year
+            this.plot = plot
+        }
     }
 
-    private fun qualityOf(url: String): Int {
-        // Quality from the URL itself only, delimited (720p, /720/).
-        // Scanning the whole page HTML stamped every stream with the
-        // first quality mentioned anywhere on the page.
-        val m = Regex("(?:^|[^0-9])(360|480|720|1080|2160)p(?:[^0-9]|$)")
-            .find(url.lowercase())
-            ?: Regex("/(360|480|720|1080|2160)/").find(url)
-        return m?.groupValues?.get(1)?.toIntOrNull() ?: 0
+    /** Accept our "#tt-<id>" urls, plain ?p=<id>, numeric ids, or slug urls. */
+    private suspend fun resolvePost(url: String): JsonNode? {
+        val id: Int? = Regex("#tt-([0-9]+)").find(url)?.groupValues?.get(1)?.toIntOrNull()
+            ?: Regex("[?&]p=([0-9]+)").find(url)?.groupValues?.get(1)?.toIntOrNull()
+            ?: url.trim().toIntOrNull()
+        if (id != null) return restPost(id)
+        val slug: String = url.substringBefore('#').trimEnd('/')
+            .substringAfterLast('/').substringBefore('?')
+        if (slug.isBlank()) return null
+        val bySlug = restPosts("per_page=1&slug=" + URLEncoder.encode(slug, "UTF-8"))
+        if (bySlug.isNotEmpty()) return bySlug.first()
+        val words = slug.replace('-', ' ')
+        val found = restPosts("per_page=20&search=" + URLEncoder.encode(words, "UTF-8"))
+        return found.firstOrNull {
+            it.path("link").asText("").trimEnd('/').endsWith("/" + slug)
+        } ?: found.firstOrNull()
     }
 
-    // One candidate stream with everything playback needs: the embed
-    // page as referer and extractor headers. Dropping these and using
-    // the site root as referer made CDN links spin forever.
+    // ------------------------------------------------------------ playback
+
     private data class Found(
         val url: String, val quality: Int, val server: String,
         val referer: String, val headers: Map<String, String> = emptyMap()
@@ -500,138 +242,46 @@ class TuktukcinemaProvider : MainAPI() {
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit
     ): Boolean {
-        val found = mutableListOf<Found>()
-        val debug = StringBuilder("template=watch-servers-page")
+        val debug = mutableListOf<String>()
+        debug += "template=wp-rest-cloudflare"
         
+        val found = mutableListOf<Found>()
+        var watchUrl = mainUrl + "/"
         try {
-            val page = app.get(data, referer = enc(mainUrl)).text
-            // Exact watch/server area of THIS title/episode only: related
-            // cards and sidebar players must not add wrong-title links.
-            val watchPage = watchScope(page)
-            debug.append(" scoped=").append(watchPage.length).append("/").append(page.length)
-            val embeds = mutableListOf<String>()
-            Regex("<iframe[^>]+(?:src|data-src)=[\"']([^\"']+)[\"']", RegexOption.IGNORE_CASE)
-                .findAll(watchPage).forEach { embeds.add(abs(it.groupValues[1])) }
-            Regex("data-(?:src|embed|url)=[\"'](https?://[^\"']+)[\"']", RegexOption.IGNORE_CASE)
-                .findAll(watchPage).forEach { embeds.add(it.groupValues[1]) }
-
-            // Watch-page links of THIS title (e.g. /watch?post=<base64>
-            // servers payload): fetch and scan for embeds/streams.
-            Regex("href=[\"']([^\"']*(?:/watch\\?|/watch/|embed\\.php)[^\"']*)[\"']", RegexOption.IGNORE_CASE)
-                .findAll(watchPage).map { abs(it.groupValues[1].replace("&amp;", "&")) }
-                .distinct().take(3).forEach { wurl ->
-                    if (wurl != data) try {
-                        val w = watchScope(app.get(wurl, referer = enc(data)).text)
-                        Regex("<iframe[^>]+(?:src|data-src)=[\"']([^\"']+)[\"']", RegexOption.IGNORE_CASE)
-                            .findAll(w).forEach { embeds.add(abs(it.groupValues[1])) }
-                        Regex("data-(?:src|embed|url)=[\"'](https?://[^\"']+)[\"']", RegexOption.IGNORE_CASE)
-                            .findAll(w).forEach { embeds.add(it.groupValues[1]) }
-                        collectStreams(unpackPacked(w), wurl, "Watch", found)
-                    } catch (e: Exception) { debug.append(" watchHrefFail") }
-                }
-            // direct streams inside the watch area only
-            collectStreams(unpackPacked(watchPage), data, "Direct", found)
-
-            // سلسلة القالب المتعرف عليه (متدربة على 30 موقع معروف)
-
-            // قالب صفحة سيرفرات: /watch/<slug>/servers + data-server/frameserver
-            try {
-                val slug = data.trimEnd('/').substringAfterLast('/')
-                for (cand in listOf(mainUrl + "/watch/" + slug + "/servers",
-                        data.trimEnd('/') + "/watch/", data.trimEnd('/') + "/servers")) {
-                    try {
-                        val w = watchScope(app.get(cand, referer = enc(data)).text)
-                        Regex("data-(?:src|embed|server|frameserver)=[\"'](https?://[^\"']+)[\"']", RegexOption.IGNORE_CASE)
-                            .findAll(w).forEach { embeds.add(it.groupValues[1]) }
-                        Regex("<iframe[^>]+(?:src|data-src)=[\"']([^\"']+)[\"']", RegexOption.IGNORE_CASE)
-                            .findAll(w).forEach { embeds.add(abs(it.groupValues[1])) }
-                        if (embeds.isNotEmpty()) break
-                    } catch (e: Exception) { debug.append(" serversPageFail=").append(e.javaClass.simpleName) }
-                }
-                debug.append(" serversPageEmbeds=").append(embeds.size)
-            } catch (e: Exception) { debug.append(" serversChain=").append(e.javaClass.simpleName) }
-
-            debug.append(" embeds=").append(embeds.distinct().size)
-            debug.append(" hosts=").append(embeds.distinct().map { hostOf(it) }.distinct().joinToString(","))
-
-            // مكتبة مضيفات: اكشط الـembed بنفسك قبل loadExtractor.
-            // قاعدة صارمة (درس 3003): صفحة embed/watch نفسها لا تُسلَّم أبدًا
-            // كرابط VIDEO — بس روابط m3u8/mp4 حقيقية أو ناتج loadExtractor.
-            val siteHost = try { java.net.URL(mainUrl).host } catch (e: Exception) { "" }
-            for (embed in embeds.distinct().take(12)) {
-                val embedHost = try { java.net.URL(embed).host } catch (e: Exception) { "" }
-                if (embedHost.contains("youtube") || embedHost == "youtu.be") continue
-                val embedLow = embed.lowercase()
-                if (embedLow.endsWith(".jpg") || embedLow.endsWith(".png") ||
-                    embedLow.contains("facebook.com") || embedLow.contains("twitter.com") ||
-                    embedLow.contains("t.me/") || embed == "about:blank") continue
-                // Same-site links are only valid as decoded watch wrappers;
-                // a same-site title/category link is a related title, skip it.
-                if (embedHost == siteHost && !embedLow.contains("/watch") &&
-                    !embedLow.contains("embed") && !embedLow.contains("player")) {
-                    debug.append(" skipSameSite=").append(embed.substringAfter(siteHost).take(40))
-                    continue
-                }
-                try {
-                    val before = found.size
-                    // vidara: POST /api/stream {filecode} -> m3u8 (من arabseed)
-                    if (embedHost.contains("vidara")) {
-                        val code = embed.trimEnd('/').substringAfterLast('/')
-                        val resp = app.post("https://" + embedHost + "/api/stream",
-                            data = mapOf("filecode" to code), referer = enc(embed)).text
-                        collectStreams(resp.replace("\\/", "/"), embed, "vidara", found)
-                    }
-                    if (found.size == before) {
-                        val eresp = app.get(embed, referer = enc(data))
-                        if (eresp.code >= 400) debug.append(" embedHttp:")
-                            .append(hostOf(embed)).append(":").append(eresp.code)
-                        val eh = eresp.text
-                        // ok.ru/doodstream/streamtape/vk: loadExtractor أضمن؛
-                        // الباقي (uqload/mixdrop/voe/vidspeeds/earnvids...) packed JS
-                        collectStreams(unpackPacked(eh), embed, hostOf(embed), found)
-                        // streamtape: رابط get_video مركّب في JS
-                        Regex("get_video\\?id=([A-Za-z0-9_-]+)&expires=([0-9]+)&ip=([A-Za-z0-9_.]+)&token=([A-Za-z0-9_-]+)")
-                            .find(eh)?.let { m ->
-                                val u = "https://" + embedHost + "/get_video?id=" + m.groupValues[1] +
-                                    "&expires=" + m.groupValues[2] + "&ip=" + m.groupValues[3] +
-                                    "&token=" + m.groupValues[4] + "&stream=1"
-                                if (found.none { it.url == u }) found.add(Found(u, 0, "streamtape", embed))
-                            }
-                    }
-                    // Known extractor hosts: always also ask loadExtractor
-                    // (the hand-built extensions rely on it), merging and
-                    // deduping; scrape alone missed/dead-ended several.
-                    val extractorHost = listOf("uqload", "mp4upload", "vidmoly",
-                        "vidspeed", "streamtape", "dood", "ok.ru", "mixdrop",
-                        "voe", "filemoon", "streamwish", "vidara", "1vid",
-                        "hgcloud", "bysesukior", "earnvids", "lulustream")
-                        .any { embedHost.contains(it) }
-                    if ((found.size == before || extractorHost) && embedHost != siteHost) {
-                        loadExtractor(embed, enc(data), subtitleCallback) { link ->
-                            // تجاهل أي ناتج هو صفحة embed نفسها (3003)
-                            val lp = try { java.net.URL(link.url).path.lowercase() }
-                                catch (e: Exception) { "" }
-                            if (lp.endsWith(".m3u8") || lp.endsWith(".mp4") ||
-                                link.type == ExtractorLinkType.M3U8) {
-                                if (found.none { it.url == link.url }) found.add(Found(
-                                    link.url, link.quality, hostOf(embed),
-                                    link.referer.ifBlank { embed }, link.headers))
-                            }
-                        }
-                    }
-                    if (found.size == before) debug.append(" noStream:").append(hostOf(embed))
-                } catch (e: Exception) { debug.append(" embedFail:").append(hostOf(embed)).append(":").append(e.javaClass.simpleName) }
+            val post: JsonNode? = resolvePost(data)
+            val slug: String = post?.path("slug")?.asText("") ?: ""
+            val link: String = post?.path("link")?.asText("") ?: ""
+            watchUrl = when {
+                slug.isNotBlank() -> mainUrl + "/" + slug + "/watch/"
+                link.startsWith("http") -> link.trimEnd('/') + "/watch/"
+                data.startsWith("http") -> data.substringBefore('#').trimEnd('/') + "/watch/"
+                else -> mainUrl + "/"
             }
-        } catch (e: Exception) { debug.append(" loadLinks=").append(e.javaClass.simpleName) }
+            debug += "watch=" + watchUrl.substringAfter(mainUrl)
 
-        // Validate before emitting: probe every candidate, expand HLS
-        // masters into real variants, drop dead links. Emitting
-        // unprobed links is what left the player spinning.
+            val servers = linkedMapOf<String, String>() // embed url -> label
+            for (pageUrl in listOf(watchUrl, link).filter { it.startsWith("http") }.distinct()) {
+                val document: Document? = fetchWatch(pageUrl, debug)
+                if (document == null) continue
+                collectServers(document, servers)
+                debug += "servers=" + servers.size
+                if (servers.isNotEmpty()) break
+            }
+            if (servers.isEmpty()) debug += "noServers"
+
+            for ((embed, label) in servers) {
+                collectFromEmbed(embed, label, watchUrl, found, subtitleCallback, debug)
+            }
+        } catch (e: Exception) {
+            debug += "EXC " + e.javaClass.simpleName + ":" + (e.message?.take(80) ?: "")
+        }
+
+        // Probe every candidate, expand HLS masters, drop dead links.
         val validated = validateFound(found, debug)
-        debug.append(" validated=").append(validated.size)
-            .append("/").append(found.size)
+        debug += "validated=" + validated.size + "/" + found.size
 
-        // Global quality filter: 360, 480, 720 only + one labeled fallback
+        // Global quality filter: 360, 480, 720 only (in that order, one per
+        // bucket per server) + one labeled fallback when nothing <=720.
         val bucket = { q: Int -> when {
             q in 1..420 -> 360; q in 421..600 -> 480; q in 601..760 -> 720; else -> 0
         } }
@@ -648,31 +298,146 @@ class TuktukcinemaProvider : MainAPI() {
         }
         chosen.sortedBy { bucket(it.quality) }.forEach { emit(callback, it, "") }
         if (chosen.isEmpty()) {
-            // DEBUG only when zero playable links, with per-server reasons.
+            // DEBUG only on zero playable links, with per-server reasons.
+            // A watch/embed page is NEVER emitted as a playable VIDEO link.
             callback(newExtractorLink(name,
-                "DEBUG no-links " + debug.toString() + " data=" + data,
-                data, ExtractorLinkType.VIDEO) {
+                "DEBUG no-links " + debug.joinToString(" ").take(450) + " data=" + data,
+                watchUrl, ExtractorLinkType.VIDEO) {
                 this.quality = Qualities.Unknown.value
+                this.referer = enc(mainUrl + "/")
             })
         }
         return true
     }
 
+    private suspend fun fetchWatch(url: String, debug: MutableList<String>): Document? {
+        // CloudflareKiller first (phone WebView passes the challenge), plain second.
+        for (useKiller in listOf(true, false)) {
+            val response = runCatching {
+                if (useKiller) app.get(url, referer = enc(mainUrl + "/"), interceptor = interceptor)
+                else app.get(url, referer = enc(mainUrl + "/"))
+            }.getOrNull()
+            if (response == null) {
+                debug += "fetch" + (if (useKiller) "CF" else "") + "=null"
+                continue
+            }
+            debug += "fetch" + (if (useKiller) "CF" else "") + "=" + response.code
+            val document: Document = response.document
+            val challenged = document.title().contains("Just a moment", ignoreCase = true)
+            if (!challenged && response.code in 200..299) return document
+        }
+        return null
+    }
+
+    private fun collectServers(document: Document, servers: MutableMap<String, String>) {
+        val items: Elements = document.select("li.server--item[data-link], [data-link]")
+        for (item: Element in items) {
+            val label: String = item.text().replace("⭐", "").trim().ifBlank { "Server" }
+            decodeDataLink(item.attr("data-link"))?.let { embed ->
+                if (!servers.containsKey(embed)) servers[embed] = label
+            }
+        }
+        val downloads: Elements = document.select("a.download--item[data-down], [data-down]")
+        for (item: Element in downloads) {
+            val label: String = item.selectFirst("span")?.text()?.trim()
+                ?.ifBlank { null } ?: item.text().trim().ifBlank { "تحميل" }
+            decodeDataLink(item.attr("data-down"))?.let { embed ->
+                if (!servers.containsKey(embed)) servers[embed] = label + " تحميل"
+            }
+        }
+        val frames: Elements = document.select(
+            ".player--iframe iframe[src], iframe[src], [data-src], [data-embed], [data-server]")
+        for (frame: Element in frames) {
+            val src: String = listOf("src", "data-src", "data-embed", "data-server")
+                .map { frame.attr(it).trim() }.firstOrNull { it.startsWith("http") } ?: continue
+            if (!isJunkHost(src) && !servers.containsKey(src)) servers[src] = hostLabel(src)
+        }
+    }
+
+    /**
+     * data-link obfuscation verified on raw watch HTML: reverse the part
+     * before '&', drop the first 6 chars, base64-decode the rest.
+     */
+    private fun decodeDataLink(value: String): String? {
+        val main: String = value.trim().substringBefore('&')
+        if (main.length < 12) return null
+        val reversed: String = main.reversed().drop(6)
+        val decoded: String = runCatching {
+            String(android.util.Base64.decode(reversed, android.util.Base64.DEFAULT),
+                Charsets.UTF_8)
+        }.getOrNull() ?: return null
+        return decoded.trim().takeIf { it.startsWith("http") }
+    }
+
+    /** Scrape the embed ourselves first; built-in extractors only as fallback. */
+    private suspend fun collectFromEmbed(
+        embed: String, label: String, referer: String,
+        found: MutableList<Found>,
+        subtitleCallback: (SubtitleFile) -> Unit,
+        debug: MutableList<String>
+    ) {
+        if (embed.contains(".m3u8") || embed.contains(".mp4")) {
+            if (found.none { it.url == embed })
+                found.add(Found(embed, qualityOf(embed), label, referer))
+            return
+        }
+        val before = found.size
+        val response = runCatching {
+            app.get(embed, headers = mapOf("User-Agent" to USER_AGENT), referer = enc(referer))
+        }.getOrNull()
+        debug += label + "=" + (response?.code?.toString() ?: "null")
+        if (response != null && response.code in 200..299) {
+            val html: String = response.text
+            collectStreams(unpackPacked(html), embed, label, found)
+            for (m in SUBTITLE_REGEX.findAll(html.replace("\\/", "/"))) {
+                runCatching { subtitleCallback(SubtitleFile("Arabic", m.value)) }
+            }
+            // Nested iframe inside the embed page: one level deep.
+            if (found.size == before) {
+                val frames: Elements = response.document.select("iframe[src]")
+                for (frame: Element in frames) {
+                    val src: String = frame.attr("src").trim()
+                    if (src.startsWith("http") && src != embed && !isJunkHost(src)) {
+                        collectFromEmbed(src, label, embed, found, subtitleCallback, debug)
+                        if (found.size > before) break
+                    }
+                }
+            }
+        }
+        if (found.size == before) {
+            val collected = mutableListOf<ExtractorLink>()
+            runCatching {
+                loadExtractor(embed, enc(referer), subtitleCallback) { collected += it }
+            }
+            for (link: ExtractorLink in collected) {
+                val lp = try { URL(link.url).path.lowercase() } catch (e: Exception) { "" }
+                // Never accept an embed/watch page itself as VIDEO (3003).
+                if (lp.endsWith(".m3u8") || lp.endsWith(".mp4") ||
+                    link.type == ExtractorLinkType.M3U8) {
+                    if (found.none { it.url == link.url }) found.add(Found(
+                        link.url,
+                        if (link.quality > 0) link.quality else qualityOf(link.name),
+                        label, link.referer.ifBlank { embed }, link.headers))
+                }
+            }
+            debug += label + ":ext=" + collected.size
+        }
+        if (found.size == before) debug += "noStream:" + label
+    }
+
     private suspend fun validateFound(
-        found: List<Found>, debug: StringBuilder
+        found: List<Found>, debug: MutableList<String>
     ): List<Found> {
         val out = mutableListOf<Found>()
         for (item in found.distinctBy { it.url }.take(16)) {
-            val path = try { java.net.URL(item.url).path.lowercase() }
-                catch (e: Exception) { "" }
+            val path = try { URL(item.url).path.lowercase() } catch (e: Exception) { "" }
             try {
                 if (path.endsWith(".m3u8")) {
                     val resp = app.get(item.url, referer = enc(item.referer),
                         headers = item.headers)
                     val text = resp.text
                     if (resp.code !in 200..299 || !text.contains("#EXTM3U")) {
-                        debug.append(" probeFail:").append(item.server)
-                            .append(":").append(resp.code)
+                        debug += "probeFail:" + item.server + ":" + resp.code
                         continue
                     }
                     val variants = mutableListOf<Found>()
@@ -683,18 +448,17 @@ class TuktukcinemaProvider : MainAPI() {
                         val uri = lines.drop(i + 1).firstOrNull {
                             it.isNotBlank() && !it.startsWith("#")
                         }?.trim() ?: continue
-                        val height = Regex("RESOLUTION=\\d+x(\\d+)").find(line)
+                        val height = Regex("RESOLUTION=[0-9]+x([0-9]+)").find(line)
                             ?.groupValues?.get(1)?.toIntOrNull()
                             ?: qualityOf(uri).takeIf { it > 0 } ?: continue
                         val resolved = try {
-                            java.net.URL(java.net.URL(item.url), uri).toString()
+                            URL(URL(item.url), uri).toString()
                         } catch (e: Exception) { continue }
                         variants.add(item.copy(url = resolved, quality = height))
                     }
                     if (variants.isNotEmpty()) out.addAll(variants) else out.add(item)
                 } else {
-                    // mp4 / get_video: bounded range probe, never download
-                    // the whole file; HTML error pages are dropped.
+                    // mp4 / get_video: bounded range probe; HTML pages dropped.
                     val probeHeaders = item.headers.toMutableMap()
                     probeHeaders["Range"] = "bytes=0-2047"
                     val resp = app.get(item.url, referer = enc(item.referer),
@@ -713,17 +477,14 @@ class TuktukcinemaProvider : MainAPI() {
                     val isFtyp = head.size > 8 &&
                         String(head, 4, 4, Charsets.US_ASCII) == "ftyp"
                     if (resp.code in 200..299 &&
-                        (isFtyp || ctype.contains("video") ||
-                            ctype.contains("octet-stream"))) {
+                        (isFtyp || ctype.contains("video") || ctype.contains("octet-stream"))) {
                         out.add(item)
                     } else {
-                        debug.append(" probeFail:").append(item.server)
-                            .append(":").append(resp.code)
+                        debug += "probeFail:" + item.server + ":" + resp.code
                     }
                 }
             } catch (e: Exception) {
-                debug.append(" probeFail:").append(item.server)
-                    .append(":").append(e.javaClass.simpleName)
+                debug += "probeFail:" + item.server + ":" + e.javaClass.simpleName
             }
         }
         return out.distinctBy { it.url }
@@ -731,26 +492,44 @@ class TuktukcinemaProvider : MainAPI() {
 
     private fun collectStreams(html: String, referer: String, server: String,
                                found: MutableList<Found>) {
-        // Require a real path ending in .m3u8/.mp4. The old regex matched
-        // "https://www.mp4" inside mp4upload's own domain and emitted
-        // that bogus URL; the player spun on it forever.
         val clean = html.replace("\\/", "/").replace("&amp;", "&")
         Regex("https?://[^\"'\\s<>]+/[^\"'\\s<>]*\\.(?:m3u8|mp4)(?:\\?[^\"'\\s<>]*)?")
             .findAll(clean).forEach { m ->
                 val u = m.value.trimEnd('.', ',', ';', ')', ']')
-                val path = try { java.net.URL(u).path.lowercase() }
-                    catch (e: Exception) { return@forEach }
+                val path = try { URL(u).path.lowercase() } catch (e: Exception) { return@forEach }
                 if (!path.endsWith(".m3u8") && !path.endsWith(".mp4")) return@forEach
                 if (found.none { it.url == u })
-                    found.add(Found(u, qualityOf(u), server, referer))
+                    found.add(Found(u, qualityOf(u), server, referer,
+                        mapOf("Referer" to enc(referer), "User-Agent" to USER_AGENT)))
             }
     }
 
-    private fun hostOf(url: String): String =
-        try { java.net.URL(url).host.substringBefore(".") } catch (e: Exception) { "Server" }
+    private fun unpackPacked(html: String): String {
+        // Dean Edwards packer, every block: }('payload',radix,count,'dict'.split('|'))
+        val out = StringBuilder(html)
+        val blockRe = Regex(
+            "\\}\\('([\\s\\S]*?)',([0-9]+),([0-9]+),'([^']*)'\\.split\\('\\|'\\)")
+        for (m in blockRe.findAll(html)) {
+            val radix = m.groupValues[2].toIntOrNull() ?: continue
+            val dict = m.groupValues[4].split("|")
+            fun decode(word: String): String {
+                val idx = try { word.toInt(radix) } catch (e: Exception) { return word }
+                return if (idx in dict.indices && dict[idx].isNotEmpty()) dict[idx] else word
+            }
+            out.append("\n").append(
+                Regex("\\b[0-9a-zA-Z]+\\b").replace(m.groupValues[1]) { decode(it.value) })
+        }
+        return out.toString()
+    }
 
-    private suspend fun emit(callback: (ExtractorLink) -> Unit,
-                             item: Found, suffix: String) {
+    private fun qualityOf(text: String): Int {
+        val m = Regex("(?:^|[^0-9])(360|480|720|1080|2160)p(?:[^0-9]|$)")
+            .find(text.lowercase())
+            ?: Regex("/(360|480|720|1080|2160)/").find(text)
+        return m?.groupValues?.get(1)?.toIntOrNull() ?: 0
+    }
+
+    private suspend fun emit(callback: (ExtractorLink) -> Unit, item: Found, suffix: String) {
         val q = if (item.quality > 0) item.quality else Qualities.Unknown.value
         val label = when {
             item.quality in 1..420 -> 360
@@ -767,7 +546,6 @@ class TuktukcinemaProvider : MainAPI() {
             if (item.url.lowercase().contains(".m3u8")) ExtractorLinkType.M3U8
             else ExtractorLinkType.VIDEO
         ) {
-            // Embed page as referer (CDNs check it), extractor headers kept.
             this.referer = enc(item.referer)
             this.quality = q
             val safeHeaders = item.headers.mapValues { (k, v) ->
@@ -775,5 +553,185 @@ class TuktukcinemaProvider : MainAPI() {
             }
             if (safeHeaders.isNotEmpty()) this.headers = safeHeaders
         })
+    }
+
+    private fun posterOf(post: JsonNode): String? =
+        post.path("featured_image_src").asText("").takeIf { it.startsWith("http") }
+            ?: post.path("blog_images").path("medium").asText("")
+                .takeIf { it.startsWith("http") }
+            ?: post.path("blog_images").path("full").asText("")
+                .takeIf { it.startsWith("http") }
+
+    // -------------------------------------------------------------- mapping
+
+    private fun JsonNode.intList(field: String): List<Int> {
+        val node: JsonNode = path(field)
+        if (!node.isArray) return emptyList()
+        val values = mutableListOf<Int>()
+        for (item: JsonNode in node) values += item.asInt(0)
+        return values.filter { it > 0 }
+    }
+
+    private fun JsonNode.toSearchResponse(): SearchResponse? {
+        val id: Int = path("id").asInt(0)
+        val rawTitle: String = htmlText(path("title").path("rendered").asText(""))
+        val link: String = path("link").asText("")
+        if (id <= 0 || rawTitle.isBlank() || !link.startsWith("http")) return null
+        val poster: String? = posterOf(this)
+        val year: Int? = YEAR_REGEX.find(rawTitle)?.value?.toIntOrNull()
+        val url = link + "#tt-" + id
+        return when (typeOf(intList("categories"), rawTitle, link)) {
+            TvType.Movie -> newMovieSearchResponse(cleanTitle(rawTitle), url, TvType.Movie) {
+                this.posterUrl = poster
+                this.year = year
+            }
+            TvType.Anime -> newTvSeriesSearchResponse(seriesTitle(rawTitle), url, TvType.Anime) {
+                this.posterUrl = poster
+                this.year = year
+            }
+            else -> newTvSeriesSearchResponse(seriesTitle(rawTitle), url, TvType.TvSeries) {
+                this.posterUrl = poster
+                this.year = year
+            }
+        }
+    }
+
+    private fun JsonNode.toEpisode(): Episode? {
+        val id: Int = path("id").asInt(0)
+        if (id <= 0) return null
+        val rawTitle: String = htmlText(path("title").path("rendered").asText(""))
+        val link: String = path("link").asText("")
+        val poster: String? = posterOf(this)
+        val episodeNumber: Int = episodeOf(rawTitle, link) ?: return null
+        return newEpisode(id.toString()) {
+            this.name = "الحلقة " + episodeNumber
+            this.season = seasonOf(rawTitle, link)
+            this.episode = episodeNumber
+            this.posterUrl = poster
+        }
+    }
+
+    private fun isEpisode(post: JsonNode): Boolean {
+        if (post.intList("categories").any { it in EPISODE_CATEGORIES }) return true
+        val title: String = htmlText(post.path("title").path("rendered").asText(""))
+        return episodeOf(title, post.path("link").asText("")) != null
+    }
+
+    /** Episode markers in title/URL or episode categories => never Movie. */
+    private fun typeOf(categories: List<Int>, rawTitle: String, link: String): TvType {
+        val episodeLike = categories.any { it in EPISODE_CATEGORIES } ||
+            episodeOf(rawTitle, link) != null ||
+            Regex("الموسم\\s+(\\d+|الاول|الأول|الثاني|الثالث|الرابع|الخامس|السادس|السابع|الثامن|التاسع|العاشر)")
+                .containsMatchIn(rawTitle) ||
+            Regex("season[-_ /]?[0-9]+", RegexOption.IGNORE_CASE)
+                .containsMatchIn(rawTitle + " " + link) ||
+            rawTitle.startsWith("مسلسل") || rawTitle.startsWith("برنامج")
+        val animeLike = categories.any { it in ANIME_CATEGORIES } ||
+            rawTitle.startsWith("انمي") || rawTitle.startsWith("أنمي")
+        return when {
+            episodeLike && animeLike -> TvType.Anime
+            episodeLike -> TvType.TvSeries
+            else -> TvType.Movie
+        }
+    }
+
+    private fun seasonOf(rawTitle: String, link: String): Int {
+        val decoded = try { java.net.URLDecoder.decode(link, "UTF-8") } catch (e: Exception) { link }
+        Regex("-s([0-9]+)-e[0-9]+").find(decoded)?.groupValues?.get(1)?.toIntOrNull()
+            ?.let { return it }
+        Regex("[sS]([0-9]+)[eE][0-9]+").find(decoded)?.groupValues?.get(1)?.toIntOrNull()
+            ?.let { return it }
+        Regex("(?:season|الموسم)[-_ /]?([0-9]+)", RegexOption.IGNORE_CASE)
+            .find(rawTitle + " " + decoded)?.groupValues?.get(1)?.toIntOrNull()
+            ?.let { return it }
+        val word: String = Regex("الموسم\\s+(\\S+)").find(rawTitle)?.groupValues?.get(1)
+            ?: return 1
+        return ARABIC_ORDINALS[word] ?: 1
+    }
+
+    private fun episodeOf(rawTitle: String, link: String): Int? {
+        val decoded = try { java.net.URLDecoder.decode(link, "UTF-8") } catch (e: Exception) { link }
+        Regex("-s[0-9]+-e([0-9]+)").find(decoded)?.groupValues?.get(1)?.toIntOrNull()
+            ?.let { return it }
+        Regex("[sS][0-9]+[eE]([0-9]+)").find(decoded)?.groupValues?.get(1)?.toIntOrNull()
+            ?.let { return it }
+        Regex("الحلقة\\s*([0-9]+)").find(rawTitle)?.groupValues?.get(1)?.toIntOrNull()
+            ?.let { return it }
+        Regex("الحلقة[-_ ]?([0-9]+)").find(decoded)?.groupValues?.get(1)?.toIntOrNull()
+            ?.let { return it }
+        return Regex("(?:episode|ep)[-_ /]?([0-9]+)", RegexOption.IGNORE_CASE)
+            .find(rawTitle + " " + decoded)?.groupValues?.get(1)?.toIntOrNull()
+    }
+
+    private fun cleanTitle(raw: String): String = raw
+        .replace(Regex("^(فيلم|مسلسل|برنامج|انمي|أنمي)\\s+"), "")
+        .replace(Regex("\\s+(مترجم|مترجمة|مدبلج|مدبلجة)(\\s+اون\\s+لاين)?\\s*$"), "")
+        .replace(Regex("\\s+اون\\s+لاين\\s*$"), "")
+        .trim()
+        .ifEmpty { raw.trim() }
+
+    private fun seriesTitle(raw: String): String {
+        var title: String = cleanTitle(raw)
+        title = title.replace(Regex("\\s+الموسم\\s+\\S+.*$"), "")
+        title = title.replace(Regex("\\s+الحلقة\\s+[0-9]+.*$"), "")
+        title = title.replace(Regex("\\s+(مترجم|مترجمة|كامل|كاملة)\\s*$"), "")
+        return title.trim().ifEmpty { cleanTitle(raw) }
+    }
+
+    private fun norm(t: String): String =
+        t.lowercase().replace(Regex("[^\\p{L}\\p{N}]+"), " ")
+            .replace(Regex("\\s+"), " ").trim()
+
+    // -------------------------------------------------------------- helpers
+
+    private fun htmlText(html: String): String {
+        if (html.isBlank()) return ""
+        val document: Document = Jsoup.parse(html)
+        return document.text().replace(Regex("\\s+"), " ").trim()
+    }
+
+    private fun hostLabel(url: String): String =
+        url.substringAfter("://").substringBefore("/").substringBefore(":")
+            .removePrefix("www.").substringBefore(".")
+            .ifBlank { name }
+
+    private fun isJunkHost(url: String): Boolean {
+        val lower = url.lowercase()
+        return listOf("imdb.com", "youtube.com", "youtu.be", "facebook.com",
+            "twitter.com", "t.me", "google.com", "doubleclick",
+            "wp-content/uploads").any { lower.contains(it) }
+    }
+
+    /** Percent-encode non-ASCII so Arabic slugs are legal in headers. */
+    private fun enc(url: String): String {
+        val sb = StringBuilder()
+        for (ch in url) {
+            val code = ch.code
+            if (code > 127 || ch == ' ' || ch == '"' || ch == '<' || ch == '>' ||
+                ch == '\\' || ch == '^' || ch == '`' || ch == '{' || ch == '|' || ch == '}'
+            ) {
+                for (b in ch.toString().toByteArray(Charsets.UTF_8)) {
+                    sb.append('%').append(String.format("%02X", b.toInt() and 0xFF))
+                }
+            } else {
+                sb.append(ch)
+            }
+        }
+        return sb.toString()
+    }
+
+    companion object {
+        private const val POST_FIELDS =
+            "id,date,slug,link,title,content,categories,tags,featured_image_src,blog_images,class_list"
+        private val YEAR_REGEX = Regex("\\b(19[0-9]{2}|20[0-9]{2})\\b")
+        private val SUBTITLE_REGEX =
+            Regex("https?://[^\\s\"'<>\\\\]+?\\.(?:vtt|srt)(?:\\?[^\\s\"'<>\\\\]*)?")
+        private val EPISODE_CATEGORIES = setOf(221258, 221316, 225978, 283152, 238759, 1558902)
+        private val ANIME_CATEGORIES = setOf(221271)
+        private val ARABIC_ORDINALS = mapOf(
+            "الاول" to 1, "الأول" to 1, "الثاني" to 2, "الثالث" to 3,
+            "الرابع" to 4, "الخامس" to 5, "السادس" to 6, "السابع" to 7,
+            "الثامن" to 8, "التاسع" to 9, "العاشر" to 10
+        )
     }
 }
