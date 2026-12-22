@@ -1,0 +1,3 @@
+// أضف في settings.gradle.kts (اسم المشروع = الاسم الظاهر في قائمة التثبيت)
+include(":a_muse_app_m")
+project(":a_muse_app_m").projectDir = file("M")
