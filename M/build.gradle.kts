@@ -1,5 +1,4 @@
-version = 1
-
+version = 2
 cloudstream {
     description = "a_muse_app_m provider for CloudStream (https://m.yaflam.com)"
     authors = listOf("a_muse_app_m")
