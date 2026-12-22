@@ -1,0 +1,8 @@
+{
+  "name": "Abdo CloudStream Extensions",
+  "description": "Arabic CloudStream extensions (abdo): movies, series and anime, qualities limited to 360/480/720",
+  "manifestVersion": 1,
+  "pluginLists": [
+    "https://raw.githubusercontent.com/lionh612/cldstm/builds/plugins.json"
+  ]
+}

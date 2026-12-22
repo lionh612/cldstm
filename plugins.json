@@ -1,0 +1,86 @@
+[
+    {
+        "fileHash": "sha256-30e19489947a64902fdf4540dd4fdc1d2eb0528b89493bef7876c917e27f7395",
+        "apiVersion": 1,
+        "repositoryUrl": "https://github.com/lionh612/cldstm",
+        "fileSize": 53545,
+        "status": 1,
+        "language": "ar",
+        "authors": [
+            "a_muse_app_m"
+        ],
+        "tvTypes": [
+            "Movie",
+            "TvSeries",
+            "Anime"
+        ],
+        "version": 2,
+        "internalName": "a_muse_app_m",
+        "description": "a_muse_app_m provider for CloudStream (https://m.yaflam.com)",
+        "url": "https://raw.githubusercontent.com/lionh612/cldstm/builds/a_muse_app_m.cs3",
+        "name": "a_muse_app_m"
+    },
+    {
+        "fileHash": "sha256-b65df1a12dc93a8f0945dd154e77a83846939636f534a260a96ac07c3daede7a",
+        "apiVersion": 1,
+        "repositoryUrl": "https://github.com/lionh612/cldstm",
+        "fileSize": 51440,
+        "status": 1,
+        "language": "ar",
+        "authors": [
+            "abdo_egybesttv"
+        ],
+        "tvTypes": [
+            "Movie",
+            "TvSeries",
+            "Anime"
+        ],
+        "version": 6,
+        "internalName": "abdo_egybesttv",
+        "description": "abdo_egybesttv provider for CloudStream (https://egybesttv.net)",
+        "url": "https://raw.githubusercontent.com/lionh612/cldstm/builds/abdo_egybesttv.cs3",
+        "name": "abdo_egybesttv"
+    },
+    {
+        "fileHash": "sha256-2d2c8ae421700c721a5ea9fcf3df3d91fb112da08d856a275dfe1d2346bdff8e",
+        "apiVersion": 1,
+        "repositoryUrl": "https://github.com/lionh612/cldstm",
+        "fileSize": 47817,
+        "status": 1,
+        "language": "ar",
+        "authors": [
+            "abdo_tuktukcinema"
+        ],
+        "tvTypes": [
+            "Movie",
+            "TvSeries",
+            "Anime"
+        ],
+        "version": 6,
+        "internalName": "abdo_tuktukcinema",
+        "description": "abdo_tuktukcinema provider for CloudStream (https://tuktukcinema.top)",
+        "url": "https://raw.githubusercontent.com/lionh612/cldstm/builds/abdo_tuktukcinema.cs3",
+        "name": "abdo_tuktukcinema"
+    },
+    {
+        "fileHash": "sha256-919b739fc798c1aba17af6ad67d0dd0e30ea350417e2469b29c4b487fe563c9a",
+        "apiVersion": 1,
+        "repositoryUrl": "https://github.com/lionh612/cldstm",
+        "fileSize": 53508,
+        "status": 1,
+        "language": "ar",
+        "authors": [
+            "abdo_vid"
+        ],
+        "tvTypes": [
+            "Movie",
+            "TvSeries",
+            "Anime"
+        ],
+        "version": 2,
+        "internalName": "abdo_vid",
+        "description": "abdo_vid provider for CloudStream (https://vid.mycima.cc)",
+        "url": "https://raw.githubusercontent.com/lionh612/cldstm/builds/abdo_vid.cs3",
+        "name": "abdo_vid"
+    }
+]
